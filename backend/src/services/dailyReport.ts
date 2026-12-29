@@ -45,7 +45,7 @@ export interface DailyReportSnapshot {
     dormitoryOccupancy: DailyReportSnapshot["totals"];
   };
   activity: Array<{
-    eventType: "CHECK_IN" | "CHECK_OUT";
+    eventType: "CHECK_IN" | "CHECK_OUT" | "RE_CHECK_IN";
     preCheckIn: boolean;
     eventTime: string;
     bookingReference: string;
@@ -103,7 +103,7 @@ interface RoomReportRow extends QueryResultRow {
 }
 
 interface ActivityReportRow extends QueryResultRow {
-  event_type: "CHECK_IN" | "CHECK_OUT";
+  event_type: "CHECK_IN" | "CHECK_OUT" | "RE_CHECK_IN";
   pre_check_in: boolean;
   event_time: Date | string;
   booking_reference: string;
@@ -303,16 +303,34 @@ const queryReportRooms = (
     ),
     additional_payments AS (
       SELECT
-        COALESCE(csp.room_id, a.room_id) AS room_id,
-        SUM(p.amount)::NUMERIC(12, 2) AS additional_amount
-      FROM payments p
-      INNER JOIN checkout_settlement_payments csp ON csp.payment_id = p.id
-      LEFT JOIN allotments a ON csp.scope_type = 'ALLOTMENT' AND a.id = csp.scope_id
-      CROSS JOIN report_period rp
-      WHERE p.payment_status = ANY(ARRAY['SUCCESS','COMPLETED','PAID','RECEIVED'])
-        AND p.payment_date >= rp.period_start
-        AND p.payment_date < rp.period_end
-      GROUP BY COALESCE(csp.room_id, a.room_id)
+        source.room_id,
+        SUM(source.amount)::NUMERIC(12, 2) AS additional_amount
+      FROM (
+        SELECT
+          COALESCE(
+            (
+              SELECT COALESCE(csp.room_id, a.room_id)
+              FROM checkout_settlement_payments csp
+              LEFT JOIN allotments a ON csp.scope_type = 'ALLOTMENT' AND a.id = csp.scope_id
+              WHERE csp.payment_id = p.id
+              LIMIT 1
+            ),
+            (
+              SELECT bse.room_id
+              FROM booking_stay_extensions bse
+              WHERE bse.payment_id = p.id
+              LIMIT 1
+            )
+          ) AS room_id,
+          p.amount
+        FROM payments p
+        CROSS JOIN report_period rp
+        WHERE p.payment_status = ANY(ARRAY['SUCCESS','COMPLETED','PAID','RECEIVED'])
+          AND p.payment_date >= rp.period_start
+          AND p.payment_date < rp.period_end
+      ) source
+      WHERE source.room_id IS NOT NULL
+      GROUP BY source.room_id
     ),
     checked_in_guests AS (
       SELECT
@@ -653,6 +671,51 @@ export const buildDailyReportSnapshot = async (
       CROSS JOIN report_period rp
       WHERE co.check_out_time >= rp.period_start
         AND co.check_out_time < rp.period_end
+
+      UNION ALL
+
+      SELECT
+        'RE_CHECK_IN'::TEXT AS event_type,
+        FALSE AS pre_check_in,
+        (bse.created_at AT TIME ZONE 'Asia/Kolkata') AS event_time,
+        b.booking_reference,
+        COALESCE(
+          (
+            SELECT STRING_AGG(DISTINCT g.guest_name, ', ' ORDER BY g.guest_name)
+            FROM allotments ext_a
+            INNER JOIN guests g ON g.id = ext_a.guest_id
+            WHERE ext_a.id = ANY(bse.allotment_ids)
+          ),
+          '—'
+        ) AS guest_name,
+        r.room_number,
+        CASE
+          WHEN array_length(bse.bed_ids, 1) = 1 THEN
+            (SELECT bd.bed_number FROM beds bd WHERE bd.id = bse.bed_ids[1])
+          ELSE NULL
+        END AS bed_number,
+        u.full_name AS handled_by,
+        CONCAT_WS(
+          ' · ',
+          'Extended to ' || TO_CHAR(bse.new_check_out_date, 'DD/MM/YYYY') || ' ' || bse.new_check_out_time ||
+            CASE
+              WHEN bse.delta_amount > 0 THEN ' (+₹' || TRIM(TO_CHAR(bse.delta_amount, 'FM999999990.00')) || ')'
+              ELSE ''
+            END,
+          CASE
+            WHEN bse.payment_amount IS NOT NULL AND bse.payment_amount > 0
+              THEN 'Paid ₹' || TRIM(TO_CHAR(bse.payment_amount, 'FM999999990.00'))
+            ELSE NULL
+          END,
+          NULLIF(BTRIM(bse.remarks), '')
+        ) AS remarks
+      FROM booking_stay_extensions bse
+      INNER JOIN bookings b ON b.id = bse.booking_id
+      INNER JOIN rooms r ON r.id = bse.room_id
+      LEFT JOIN users u ON u.id = bse.extended_by
+      CROSS JOIN report_period rp
+      WHERE (bse.created_at AT TIME ZONE 'Asia/Kolkata') >= rp.period_start
+        AND (bse.created_at AT TIME ZONE 'Asia/Kolkata') < rp.period_end
     ) events
     ORDER BY events.event_time, events.booking_reference, events.guest_name
     `,

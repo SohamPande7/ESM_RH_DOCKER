@@ -163,6 +163,93 @@ router.post("/beds/:bedId/assign", async (req: Request, res: Response): Promise<
   }
 });
 
+router.post("/beds/:bedId/complete", async (req: Request, res: Response): Promise<void> => {
+  if (!canManageHousekeeping(req)) {
+    res.status(403).json({ success: false, message: "Housekeeping access is not allowed." });
+    return;
+  }
+
+  const bedId = typeof req.params.bedId === "string" ? req.params.bedId : "";
+  if (!validId(bedId)) {
+    res.status(400).json({ success: false, message: "A valid bed ID is required." });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const cycleResult = await client.query(
+      `
+      SELECT cycle.*
+      FROM bed_housekeeping_cycles cycle
+      INNER JOIN beds bed ON bed.id = cycle.bed_id
+      WHERE cycle.bed_id = $1 AND cycle.state = 'CLEANING'
+      FOR UPDATE OF cycle, bed
+      `,
+      [bedId],
+    );
+    const cycle = cycleResult.rows[0];
+    if (!cycle) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ success: false, message: "No active housekeeping cycle was found for this bed." });
+      return;
+    }
+
+    const updatedCycle = await client.query(
+      `
+      UPDATE bed_housekeeping_cycles
+      SET state = 'COMPLETED',
+          completed_at = CASE
+            WHEN auto_available_at <= CURRENT_TIMESTAMP THEN auto_available_at
+            ELSE CURRENT_TIMESTAMP
+          END,
+          completion_type = CASE
+            WHEN auto_available_at <= CURRENT_TIMESTAMP THEN 'AUTOMATIC'
+            ELSE 'MANUAL'
+          END,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = $1 AND state = 'CLEANING'
+      RETURNING *
+      `,
+      [cycle.id],
+    );
+    await client.query(
+      `
+      UPDATE beds bed
+      SET bed_status = CASE
+        WHEN EXISTS (
+          SELECT 1 FROM allotments allotment
+          WHERE allotment.room_id = bed.room_id
+            AND (allotment.bed_id = bed.id OR allotment.bed_id IS NULL)
+            AND allotment.allotment_status = 'ALLOTTED'
+            AND EXISTS (SELECT 1 FROM check_ins ci WHERE ci.allotment_id = allotment.id)
+            AND NOT EXISTS (SELECT 1 FROM check_outs co WHERE co.allotment_id = allotment.id)
+        ) THEN 'OCCUPIED'
+        WHEN EXISTS (
+          SELECT 1 FROM allotments allotment
+          WHERE allotment.room_id = bed.room_id
+            AND (allotment.bed_id = bed.id OR allotment.bed_id IS NULL)
+            AND allotment.allotment_status = 'ALLOTTED'
+            AND NOT EXISTS (SELECT 1 FROM check_outs co WHERE co.allotment_id = allotment.id)
+        ) THEN 'BOOKED'
+        ELSE 'AVAILABLE'
+      END
+      WHERE bed.id = $1
+        AND UPPER(COALESCE(bed.bed_status, '')) IN ('NEEDS_CLEANING', 'CLEANING')
+      `,
+      [bedId],
+    );
+    await client.query("COMMIT");
+    res.json({ success: true, cycle: updatedCycle.rows[0] });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error("Bed housekeeping completion error:", error);
+    res.status(500).json({ success: false, message: "Unable to complete bed housekeeping." });
+  } finally {
+    client.release();
+  }
+});
+
 router.get("/:cycleId", async (req: Request, res: Response): Promise<void> => {
   if (!canManageHousekeeping(req)) {
     res.status(403).json({ success: false, message: "Housekeeping access is not allowed." });
@@ -239,6 +326,19 @@ router.post("/:cycleId/assign", async (req: Request, res: Response): Promise<voi
     }
 
     if (cycle.state === "CLEANING" || cycle.state === "COMPLETED") {
+      if (cycle.state === "CLEANING") {
+        await client.query(
+          `
+          UPDATE rooms
+          SET room_status = 'CLEANING',
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = $1
+            AND UPPER(COALESCE(room_status, '')) = 'NEEDS_CLEANING'
+            AND NOT COALESCE(is_under_maintenance, FALSE)
+          `,
+          [cycle.room_id],
+        );
+      }
       await client.query("COMMIT");
       res.json({ success: true, cycle });
       return;
@@ -280,6 +380,17 @@ router.post("/:cycleId/assign", async (req: Request, res: Response): Promise<voi
       `,
       [cycleId, req.authUser?.id],
     );
+    await client.query(
+      `
+      UPDATE rooms
+      SET room_status = 'CLEANING',
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = $1
+        AND UPPER(COALESCE(room_status, '')) <> 'STORE'
+        AND NOT COALESCE(is_under_maintenance, FALSE)
+      `,
+      [cycle.room_id],
+    );
     await client.query("COMMIT");
     res.json({ success: true, cycle: updateResult.rows[0] });
   } catch (error) {
@@ -307,7 +418,13 @@ router.post("/:cycleId/complete", async (req: Request, res: Response): Promise<v
   try {
     await client.query("BEGIN");
     const cycleResult = await client.query(
-      "SELECT * FROM room_housekeeping_cycles WHERE id = $1 FOR UPDATE",
+      `
+      SELECT cycle.*
+      FROM room_housekeeping_cycles cycle
+      INNER JOIN rooms room ON room.id = cycle.room_id
+      WHERE cycle.id = $1
+      FOR UPDATE OF cycle, room
+      `,
       [cycleId],
     );
     const cycle = cycleResult.rows[0];
@@ -316,7 +433,49 @@ router.post("/:cycleId/complete", async (req: Request, res: Response): Promise<v
       res.status(404).json({ success: false, message: "Housekeeping cycle was not found." });
       return;
     }
+
+    const syncRoomStatusAfterCleaning = () =>
+      client.query(
+        `
+        UPDATE rooms room
+        SET room_status = CASE
+          WHEN EXISTS (
+            SELECT 1
+            FROM allotments allotment
+            WHERE allotment.room_id = room.id
+              AND allotment.allotment_status = 'ALLOTTED'
+              AND EXISTS (
+                SELECT 1 FROM check_ins checkin
+                WHERE checkin.allotment_id = allotment.id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM check_outs checkout
+                WHERE checkout.allotment_id = allotment.id
+              )
+          ) THEN 'OCCUPIED'
+          WHEN EXISTS (
+            SELECT 1
+            FROM allotments allotment
+            WHERE allotment.room_id = room.id
+              AND allotment.allotment_status = 'ALLOTTED'
+              AND NOT EXISTS (
+                SELECT 1 FROM check_outs checkout
+                WHERE checkout.allotment_id = allotment.id
+              )
+          ) THEN 'BOOKED'
+          ELSE 'AVAILABLE'
+        END,
+        updated_at = CURRENT_TIMESTAMP
+        WHERE room.id = $1
+          AND UPPER(COALESCE(room.room_status, '')) IN ('NEEDS_CLEANING', 'CLEANING')
+          AND UPPER(COALESCE(room.room_status, '')) <> 'STORE'
+          AND NOT COALESCE(room.is_under_maintenance, FALSE)
+        `,
+        [cycle.room_id],
+      );
+
     if (cycle.state === "COMPLETED") {
+      await syncRoomStatusAfterCleaning();
       await client.query("COMMIT");
       res.json({ success: true, cycle });
       return;
@@ -349,6 +508,7 @@ router.post("/:cycleId/complete", async (req: Request, res: Response): Promise<v
       `,
       [cycleId, req.authUser?.id],
     );
+    await syncRoomStatusAfterCleaning();
     await client.query("COMMIT");
     res.json({ success: true, cycle: updateResult.rows[0] });
   } catch (error) {

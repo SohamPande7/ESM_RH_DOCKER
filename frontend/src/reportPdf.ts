@@ -33,7 +33,7 @@ interface DailyReportResponse {
     total: number;
   };
   activity: Array<{
-    eventType: "CHECK_IN" | "CHECK_OUT";
+    eventType: "CHECK_IN" | "CHECK_OUT" | "RE_CHECK_IN";
     eventTime: string;
     bookingReference: string;
     guestName: string;
@@ -84,7 +84,13 @@ const buildReportHtml = (report: DailyReportResponse): string => {
     .map(
       (item) => `
         <tr>
-          <td>${item.eventType === "CHECK_IN" ? "Check-in" : "Check-out"}</td>
+          <td>${
+            item.eventType === "CHECK_IN"
+              ? "Check-in"
+              : item.eventType === "RE_CHECK_IN"
+                ? "Re-Check-in"
+                : "Check-out"
+          }</td>
           <td>${formatDateTime(item.eventTime)}</td>
           <td>${escapeHtml(item.bookingReference)}</td>
           <td>${escapeHtml(item.guestName)}</td>

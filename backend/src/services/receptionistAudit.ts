@@ -45,6 +45,9 @@ export const getActivityType = (method: string, rawPath: string): string => {
   if (path.startsWith("/api/check-ins/") && verb === "POST") {
     return path.includes("bed") ? "BED_WISE_CHECK_IN" : "CHECK_IN";
   }
+  if (path === "/api/check-outs/re-check-in" && verb === "POST") {
+    return "RE_CHECK_IN";
+  }
   if (path.startsWith("/api/check-outs/") && verb === "POST") {
     return path.includes("bed") ? "BED_WISE_CHECK_OUT" : "CHECK_OUT";
   }
@@ -80,6 +83,10 @@ const allowedDetailKeys = new Set([
   "payment_method",
   "checkout_type",
   "invoice_type",
+  "extension_start_date",
+  "extension_start_time",
+  "new_check_out_date",
+  "new_check_out_time",
 ]);
 
 export const sanitizeActivityDetails = (

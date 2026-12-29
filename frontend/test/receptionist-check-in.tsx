@@ -74,16 +74,15 @@ const checkedInGuests = guests.map((item) => ({
   amount_paid: "750.00",
   is_early_checkout: item.room_id === "ac",
   feedback_recorded: item.room_id === "ac",
-  is_late_checkout: item.room_id === "dm",
+  is_checkout_overdue: item.room_id === "dm",
   is_final_checkout_group: item.room_id === "ac" || item.allotment_id === "dm2",
   has_prior_early_checkout: item.allotment_id === "dm2",
-  delayed_checkout_estimate: item.room_id === "dm" ? { amount: 120, billableHours: 2 } : null,
 }));
 checkedInGuests.push({
   ...checkedInGuests[2], room_id: "hall", room_number: "HALL", category_name: "HALL",
   is_final_checkout_group: true, has_prior_early_checkout: true, feedback_recorded: true,
   allotment_id: "hall1", bed_id: "hall-bed1", booking_id: "hall-booking", booking_reference: "HALL-001",
-  is_early_checkout: true, is_late_checkout: false, delayed_checkout_estimate: null,
+  is_early_checkout: true, is_checkout_overdue: false,
 });
 const checkoutRequests: Array<{ route: string; body: Record<string, unknown> }> = [];
 let roomCheckedIn = false;
@@ -301,7 +300,7 @@ async function run() {
 
   await click(roomCards, "AC 1");
   await waitFor(() => status().includes("before check-out"), "Occupied room did not open checkout");
-  await click(action, "Check-out");
+  await click(action, "Pre Check-out");
   if (checkoutRequests.length || !status().includes("Choose No refund")) throw new Error("Checkout skipped the refund decision");
   const refund = document.querySelector<HTMLSelectElement>(".receptionist-payment-panel select")!;
   refund.value = "YES";
@@ -317,7 +316,7 @@ async function run() {
   noRefund.value = "NO";
   noRefund.dispatchEvent(new Event("change", { bubbles: true }));
   await pause();
-  await click(action, "Check-out");
+  await click(action, "Pre Check-out");
   await waitFor(() => Boolean(document.querySelector(".checkout-followup-card")), "Required housekeeping did not open");
   if (checkoutRequests[0]?.route !== "check-outs/room" || checkoutRequests[0].body.room_id !== "ac" ||
       checkoutRequests[0].body.checkout_type !== "PRE_CHECKOUT" || checkoutRequests[0].body.skip_refund !== true) {
@@ -362,9 +361,9 @@ async function run() {
   await selectDormitory("DM 1");
   await click(beds, "Bed 1");
   await waitFor(() => status().includes("before check-out"), "Occupied bed did not open checkout");
-  await click(action, "Check-out");
+  await click(action, "Normal Checkout");
   if (checkoutRequests[1]?.route !== "check-outs" || checkoutRequests[1].body.allotment_id !== "dm1" ||
-      checkoutRequests[1].body.checkout_type !== "DELAYED_CHECKOUT" || released.has("dm2") ||
+      checkoutRequests[1].body.checkout_type !== "SCHEDULED" || released.has("dm2") ||
       document.querySelector(".checkout-followup-card")) {
     throw new Error("Dormitory checkout changed another bed or opened room housekeeping");
   }

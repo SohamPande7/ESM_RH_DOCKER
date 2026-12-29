@@ -66,7 +66,6 @@ try {
   await sql("INSERT INTO checkout_email_settings DEFAULT VALUES");
   await sql("CREATE TEMP TABLE users AS SELECT $1::uuid AS id, 'Test' AS full_name, true AS is_active", [actor]);
   await sql("CREATE TEMP TABLE room_categories AS SELECT 1 AS id, 'DORMITORY' AS category_name");
-  await sql("CREATE TEMP TABLE delayed_checkout_rate_cards (rate_category text, hourly_rate numeric)");
   await sql("CREATE TEMP TABLE booking_workflow_progress (booking_id uuid, progress_data jsonb)");
   const query = (statement, ...params) => {
     if (statement === "BEGIN") return sql("SAVEPOINT api");

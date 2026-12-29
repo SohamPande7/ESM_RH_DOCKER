@@ -203,7 +203,7 @@ function CheckoutHousekeepingStep({
                 : text("Assign to Housekeeping", "हाऊसकीपिंगकडे सोपवा")}
             </button>
           )}
-          {cycle && cycle.state !== "PENDING_ASSIGNMENT" && (
+          {((cycle && cycle.state !== "PENDING_ASSIGNMENT") || (!loading && !cycle)) && (
             <button
               type="button"
               className="checkout-followup-primary"

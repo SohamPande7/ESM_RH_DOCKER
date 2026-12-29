@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { generateStructuredPdfBytes, triggerBrowserPrintWithTitle } from "../browserPdf";
+import { autoSavePdfToServer } from "../documentAutoSave";
 import { apiFetch } from "../api";
 import { useLanguage } from "../i18n/LanguageContext";
 import BrandLogo from "../components/BrandLogo";
@@ -172,16 +174,77 @@ export default function CreditMemoSettlement({ onBack }: { onBack: () => void })
     if (details?.settlement.status !== "SETTLED") return;
     window.print();
   };
+  const autoSavedSettlementRef = useRef<string>("");
+  const buildAndAutoSaveSettlement = useCallback(async (force = false) => {
+    if (details?.settlement.status !== "SETTLED") return null;
+    const s = details.settlement;
+    const title = `Credit-Memo-Final-${s.booking_reference}`;
+    if (!force && autoSavedSettlementRef.current === title) return null;
+    const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+      title: "CREDIT MEMO FINAL SETTLEMENT",
+      subtitle: `Booking: ${s.booking_reference}`,
+      fileName: title,
+      footerLabel: `Credit Memo Settlement: ${s.booking_reference}`,
+      meta: [
+        ["Credit Memo Ref", s.credit_memo_reference],
+        ["Booking Ref", s.booking_reference],
+        ["Applicant", s.applicant_name],
+        ["Room(s)", s.room_numbers || "—"],
+      ],
+      sections: [
+        {
+          heading: "Settlement Summary",
+          pairs: [
+            ["Original Amount", `₹${Number(s.original_amount || 0).toFixed(2)}`],
+            ["Total Settled", `₹${Number(s.total_settled || 0).toFixed(2)}`],
+            ["Outstanding Balance", `₹${Number(s.outstanding_balance || 0).toFixed(2)}`],
+            ["Status", s.status],
+          ],
+        },
+        ...(details.history?.length
+          ? [{
+              heading: "Payment Transactions",
+              table: {
+                headers: ["Date", "Mode", "Reference", "Amount (₹)"],
+                alignRightCols: [3],
+                rows: details.history.map((t) => [
+                  t.payment_date,
+                  t.payment_mode,
+                  t.transaction_reference || "—",
+                  Number(t.amount || 0).toFixed(2),
+                ]),
+              },
+            }]
+          : []),
+      ],
+    });
+    const saved = await autoSavePdfToServer("credit-memo-settlements", fileName, pdfBytes, { force });
+    if (saved) autoSavedSettlementRef.current = title;
+    return saved;
+  }, [details]);
+
+  useEffect(() => {
+    if (window.electronAPI?.savePrintablePdf || details?.settlement.status !== "SETTLED") return;
+    void buildAndAutoSaveSettlement(false).then((saved) => {
+      if (saved) setNotice(`Final settlement PDF auto-saved: ${saved.relativePath}`);
+    });
+  }, [details?.settlement.status, buildAndAutoSaveSettlement]);
+
   const saveFinalSettlement = async () => {
     if (details?.settlement.status !== "SETTLED") return;
+    const title = `Credit-Memo-Final-${details.settlement.booking_reference}`;
     if (!window.electronAPI?.savePrintablePdf) {
-      setError("PDF saving is available only in the desktop app.");
+      const saved = await buildAndAutoSaveSettlement(true);
+      triggerBrowserPrintWithTitle(title);
+      setNotice(saved
+        ? `Final settlement PDF auto-saved: ${saved.relativePath}`
+        : `Print / Save PDF dialog opened for ${title}.pdf.`);
       return;
     }
     try {
       await window.electronAPI.savePrintablePdf(
         "reports",
-        `Credit-Memo-Final-${details.settlement.booking_reference}`,
+        title,
       );
       setNotice("Final settlement PDF saved.");
     } catch (saveError) {

@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { flushSync } from "react-dom";
+import { generateStructuredPdfBytes, triggerBrowserPrintWithTitle } from "../browserPdf";
+import { autoSavePdfToServer } from "../documentAutoSave";
 
 import "../App.css";
 import RefundMemoDocument from "../components/RefundMemoDocument";
@@ -274,9 +276,47 @@ function RefundMemo({
     setPdfSaveError("");
     try {
       if (!window.electronAPI) {
-        throw new Error(
-          "Refund memo PDF auto-save is available only in the ESM Rest House desktop app."
-        );
+        flushSync(() => setGeneratedAt(generatedAt ?? new Date().toISOString()));
+        try {
+          const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+            title: memoType === "CREDIT_MEMO" ? "CREDIT REFUND MEMO" : "REFUND MEMO",
+            subtitle: `Memo No: ${memoNumber}`,
+            fileName: memoNumber,
+            footerLabel: `Refund Memo: ${memoNumber} · Booking: ${bookingReference || ""}`,
+            meta: [
+              ["Booking Reference", bookingReference || "—"],
+              ["Memo Date", memoDate || "—"],
+              ["Applicant / Guest", bookingPersonName || guestName || "—"],
+              ["Refundable Amount", `₹${Number(refundableAmount || 0).toFixed(2)}`],
+            ],
+            sections: [
+              {
+                heading: "Refund Breakdown",
+                pairs: [
+                  ["Total Amount", `₹${Number(totalAmount || 0).toFixed(2)}`],
+                  ["Paid Amount", `₹${Number(paidAmount || 0).toFixed(2)}`],
+                  ["Retained / Adjusted", `₹${Number(retainedAmount || 0).toFixed(2)}`],
+                  ["Refundable Amount", `₹${Number(refundableAmount || 0).toFixed(2)}`],
+                  ["Remarks", remarks || calculationRemarks || "—"],
+                ],
+              },
+              {
+                heading: "Bank Details",
+                pairs: [
+                  ["Account Holder", bankAccountHolder || "—"],
+                  ["Bank / Branch", [bankName, bankBranch].filter(Boolean).join(" · ") || "—"],
+                  ["IFSC", bankIfsc || "—"],
+                  ["Account No.", bankAccountNumber || "—"],
+                ],
+              },
+            ],
+          });
+          await autoSavePdfToServer("refund-memos", fileName, pdfBytes);
+        } catch (autoError) {
+          console.warn("Refund memo auto-save skipped:", autoError);
+        }
+        triggerBrowserPrintWithTitle(memoNumber);
+        return true;
       }
       // Commit the issuance time before Electron captures the printable document.
       flushSync(() => setGeneratedAt(generatedAt ?? new Date().toISOString()));

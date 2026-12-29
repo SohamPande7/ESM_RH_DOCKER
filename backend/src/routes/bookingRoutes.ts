@@ -3730,6 +3730,9 @@ router.post(
                 applicant_type: applicantType,
                 service_number: governmentApplicant ? null : serviceNumber,
                 rank: governmentApplicant ? "" : rank,
+                full_name: fullName,
+                mobile_number: mobileNumber,
+                address,
                 aadhaar_number: aadhaarNumber,
             }, true);
             const file = files[0];

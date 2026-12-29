@@ -79,7 +79,13 @@ const financialYearMovementsQuery = `
       SUM(p.amount) FILTER (WHERE UPPER(p.payment_method) = 'CASH') AS cash,
       SUM(p.amount) FILTER (WHERE UPPER(p.payment_method) IN ('ONLINE', 'UPI')) AS online,
       SUM(p.amount) FILTER (WHERE UPPER(p.payment_method) = 'CHEQUE') AS cheque,
-      SUM(p.amount) FILTER (WHERE csp.payment_id IS NOT NULL) AS additional_amount,
+      SUM(p.amount) FILTER (
+        WHERE EXISTS (
+          SELECT 1 FROM checkout_settlement_payments csp WHERE csp.payment_id = p.id
+        ) OR EXISTS (
+          SELECT 1 FROM booking_stay_extensions bse WHERE bse.payment_id = p.id
+        )
+      ) AS additional_amount,
       COUNT(*) FILTER (
         WHERE COALESCE(UPPER(p.payment_method), '') NOT IN ('CASH', 'ONLINE', 'UPI', 'CHEQUE', 'CREDIT_MEMO')
       ) AS unsupported_method_count,
@@ -87,7 +93,6 @@ const financialYearMovementsQuery = `
         WHERE COALESCE(UPPER(p.payment_method), '') NOT IN ('CASH', 'ONLINE', 'UPI', 'CHEQUE', 'CREDIT_MEMO')
       ) AS unsupported_methods
     FROM payments p
-    LEFT JOIN checkout_settlement_payments csp ON csp.payment_id = p.id
     WHERE p.payment_date >= $1::DATE
       AND p.payment_date < $2::DATE
       AND UPPER(p.payment_status) = ANY($3::TEXT[])

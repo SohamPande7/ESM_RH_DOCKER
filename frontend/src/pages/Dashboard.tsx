@@ -545,8 +545,38 @@ function Dashboard({
   }, [user.role]);
 
   useEffect(() => {
-    if (user.role !== "ADMIN" || !window.electronAPI) {
+    if (user.role !== "ADMIN") {
       return;
+    }
+
+    if (!window.electronAPI) {
+      let cancelled = false;
+      void apiFetch("http://localhost:5000/api/documents/directories")
+        .then((res) => res.json())
+        .then((data: {
+          success?: boolean;
+          directories?: Array<{
+            category: string;
+            relativePath: string;
+            fileCount: number;
+          }>;
+        }) => {
+          if (cancelled || !data.success || !Array.isArray(data.directories)) return;
+          const nextDirs: Record<string, string | null> = {};
+          for (const dir of data.directories) {
+            nextDirs[dir.category] = `${dir.relativePath} (${dir.fileCount} file${dir.fileCount === 1 ? "" : "s"})`;
+          }
+          setPdfSaveDirectories((current) => ({ ...current, ...nextDirs }));
+        })
+        .catch(() => {
+          // ignore silent load errors
+        })
+        .finally(() => {
+          if (!cancelled) setPdfDirectoryLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     }
 
     let cancelled = false;

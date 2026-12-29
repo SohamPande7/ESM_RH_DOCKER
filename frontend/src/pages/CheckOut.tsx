@@ -1,12 +1,15 @@
 import { formatTime } from "../components/cancellationFormat";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "../api";
+import { downloadFinalBillPdf, generateFinalBillPdfBytes, printElementCleanly } from "../browserPdf";
+import { autoSavePdfToServer } from "../documentAutoSave";
 import { formatActualStay, formatExpectedStay } from "../stayTimes";
 import { checkoutTypeFor, needsCheckoutRefundDecision, type CheckoutType } from "../checkoutTiming";
 import BrandLogo from "../components/BrandLogo";
 import CheckoutHousekeepingStep from "../components/CheckoutHousekeepingStep";
 import CheckoutSettlementStep from "../components/CheckoutSettlementStep";
 import CheckoutEmailStatus, { type EmailStatus } from "../components/CheckoutEmailStatus";
+import ReCheckInModal, { type ReCheckInTarget } from "../components/ReCheckInModal";
 import RefundMemo, {
   type RefundMemoData,
   type RefundMemoDraft,
@@ -39,8 +42,6 @@ interface EligibleGuest {
   check_in_date: string;
   expected_check_out_date: string;
   expected_check_out_time?: string | null;
-  checkout_grace_period_minutes?: number;
-  delayed_checkout_hourly_rate?: number | string | null;
   allotment_status: string;
   check_in_id?: string;
   check_in_time?: string;
@@ -49,8 +50,7 @@ interface EligibleGuest {
     | "NOT_CHECKED_IN"
     | "CHECKED_IN";
   is_early_checkout?: boolean;
-  is_late_checkout?: boolean;
-  is_checkout_grace_period?: boolean;
+  is_checkout_overdue?: boolean;
   is_final_checkout_group?: boolean;
   has_approved_refund_memo?: boolean;
   has_prior_early_checkout?: boolean;
@@ -93,7 +93,6 @@ interface PendingBill {
   expected_check_out_date: string;
   expected_check_out_time?: string | null;
   actual_check_in_at?: string | null;
-  has_delayed_checkout?: boolean;
 }
 
 interface BillDetails {
@@ -143,15 +142,6 @@ interface BillDetails {
   other_relation_count?: number;
   other_relation_rate?: number;
   other_relation_charges?: number;
-  delayed_checkout_charges?: number;
-  delayed_checkout_units?: Array<{
-    unit_key: string;
-    room_number: string;
-    bed_number: number | null;
-    billable_hours: number;
-    hourly_rate: number;
-    amount: number;
-  }>;
   pricing_source?: string;
   legacy_daily_rate?: number | null;
   legacy_authorization_reason?: string | null;
@@ -270,6 +260,8 @@ const CheckOut: React.FC<CheckOutProps> = ({
 
   const [checkoutType, setCheckoutType] =
     useState<CheckoutType | null>(null);
+  const [reCheckInTarget, setReCheckInTarget] =
+    useState<ReCheckInTarget | null>(null);
 
   const [remarks, setRemarks] = useState("");
 
@@ -385,10 +377,14 @@ const CheckOut: React.FC<CheckOutProps> = ({
     const billNumber = bill.bill_number;
     setBillPdfStatus({ billNumber, saving: true });
     try {
-      if (!window.electronAPI) {
-        throw new Error(
-          "Automatic bill PDF saving is available only in the ESM Rest House desktop app."
-        );
+      if (!window.electronAPI?.saveBillPdf) {
+        const fileName = await downloadFinalBillPdf({ ...bill, show_signatures: true });
+        setBillPdfStatus({
+          billNumber,
+          filePath: fileName,
+          saving: false,
+        });
+        return true;
       }
       const admin = userRole === "ADMIN";
       const rendered = billPreviewRef.current;
@@ -444,7 +440,36 @@ const CheckOut: React.FC<CheckOutProps> = ({
     }
 
     autoSavedBillNumber.current = generatedBill.bill_number;
-    void saveBillPdf(generatedBill);
+    if (window.electronAPI?.saveBillPdf) {
+      void saveBillPdf(generatedBill);
+      return;
+    }
+
+    let active = true;
+    const billToSave = { ...generatedBill, show_signatures: true };
+    setBillPdfStatus({ billNumber: generatedBill.bill_number, saving: true });
+    void (async () => {
+      try {
+        const { fileName, pdfBytes } = await generateFinalBillPdfBytes(billToSave);
+        const saved = await autoSavePdfToServer("bills", fileName, pdfBytes);
+        if (!active) return;
+        setBillPdfStatus({
+          billNumber: generatedBill.bill_number,
+          filePath: saved?.relativePath || fileName,
+          saving: false,
+        });
+      } catch (saveError) {
+        if (!active) return;
+        setBillPdfStatus({
+          billNumber: generatedBill.bill_number,
+          error: saveError instanceof Error ? saveError.message : "Unable to auto-save bill PDF.",
+          saving: false,
+        });
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [generatedBill, saveBillPdf, showBillSection]);
 
   // ---------------------------------------------------------
@@ -719,11 +744,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
     resumePendingBillId.current = pendingBill.checkout_id;
     setSelectedGuest(guest);
     setPostCheckoutWorkflow(null);
-    setCheckoutType(
-      pendingBill.has_delayed_checkout
-        ? "DELAYED_CHECKOUT"
-        : "SCHEDULED"
-    );
+    setCheckoutType("SCHEDULED");
     setCompletedCheckout({
       id: pendingBill.checkout_id,
       booking_id: pendingBill.booking_id,
@@ -752,6 +773,12 @@ const CheckOut: React.FC<CheckOutProps> = ({
     guest: EligibleGuest
   ) => {
     resumePendingBillId.current = null;
+    autoBillGenerationKey.current = null;
+    autoSavedBillNumber.current = null;
+    setBillPdfStatus(null);
+    setAdditionalPersonCount(0);
+    setOtherRelationCount(0);
+    setReCheckInTarget(null);
     setCheckoutSettlementReady(false);
     setSelectedGuest(guest);
 
@@ -1091,9 +1118,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
               remarks.trim() ||
               (checkoutType === "PRE_CHECKOUT"
                 ? "Pre Check-Out"
-                : checkoutType === "DELAYED_CHECKOUT"
-                  ? "Delayed Check-Out"
-                  : "Scheduled Check-Out"),
+                : "Normal Check-Out"),
           } : {
             booking_id:
               selectedGuest.booking_id,
@@ -1120,9 +1145,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
               (checkoutType ===
               "PRE_CHECKOUT"
                 ? "Pre Check-Out"
-                : checkoutType === "DELAYED_CHECKOUT"
-                  ? "Delayed Check-Out"
-                  : "Scheduled Check-Out"),
+                : "Normal Check-Out"),
           }),
         }
       );
@@ -1158,6 +1181,11 @@ const CheckOut: React.FC<CheckOutProps> = ({
           roomLabel: `Room ${selectedGuest.room_number}${selectedGuest.bed_number == null ? "" : ` · Bed ${selectedGuest.bed_number}`}`,
           bookingComplete: false,
         });
+        else {
+          setSuccess(
+            "Check-out completed. The final bill will be available after the remaining room/bed groups check out."
+          );
+        }
         setSelectedGuest(null);
         setCheckoutType(null);
         setPreCheckoutStep(null);
@@ -1180,6 +1208,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
         });
       } else {
         setPostCheckoutWorkflow(null);
+        resumePendingBillId.current = checkout.id;
       }
 
       if (
@@ -1190,11 +1219,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
           "Pre Check-Out completed. Generating the final bill..."
         );
       } else {
-        setSuccess(
-          checkoutType === "DELAYED_CHECKOUT"
-            ? "Delayed Check-Out completed successfully. The delayed charge will be included in the final bill."
-            : "Scheduled Check-Out completed successfully."
-        );
+        setSuccess("Normal Check-Out completed successfully with zero late charges.");
       }
 
     } catch (err: unknown) {
@@ -1307,9 +1332,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
       setSuccess(
         checkoutType === "PRE_CHECKOUT"
           ? "Pre Check-Out and final bill completed successfully."
-          : checkoutType === "DELAYED_CHECKOUT"
-            ? "Delayed Check-Out and final bill completed successfully."
-          : "Check-Out and final bill completed successfully."
+          : "Normal Check-Out and final bill completed successfully."
       );
       return "GENERATED";
     } catch (err: unknown) {
@@ -1462,8 +1485,11 @@ const CheckOut: React.FC<CheckOutProps> = ({
       return;
     }
 
-    await saveBillPdf(generatedBill);
-    window.print();
+    const printable = billPreviewRef.current?.querySelector<HTMLElement>(".final-bill-printable") ?? null;
+    if (window.electronAPI?.saveBillPdf) {
+      await saveBillPdf(generatedBill);
+    }
+    await printElementCleanly(printable, generatedBill.bill_number);
   };
 
   // ---------------------------------------------------------
@@ -1471,6 +1497,14 @@ const CheckOut: React.FC<CheckOutProps> = ({
   // ---------------------------------------------------------
 
   const resetSelection = () => {
+    resumePendingBillId.current = null;
+    autoBillGenerationKey.current = null;
+    autoSavedBillNumber.current = null;
+    setBillPdfStatus(null);
+    setAdditionalPersonCount(0);
+    setOtherRelationCount(0);
+    setReCheckInTarget(null);
+    setCheckoutSettlementReady(false);
     setSelectedGuest(null);
 
     setCheckoutType(null);
@@ -1517,6 +1551,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
     setSuccess("");
 
     setRemarks("");
+    void loadEligibleGuests();
   };
 
   // ---------------------------------------------------------
@@ -1572,7 +1607,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
               fontSize: 16,
             }}
           >
-            Complete scheduled or pre check-out process
+            Complete normal check-out, re-check-in (extend stay), or pre check-out
           </p>
         </div>
 
@@ -2284,12 +2319,12 @@ const CheckOut: React.FC<CheckOutProps> = ({
                           "#1f4d36",
                       }}
                     >
-                      {selectedGuest.is_checkout_grace_period ? "GRACE PERIOD" : "SCHEDULED CHECK-OUT"}
+                      {selectedGuest.is_checkout_overdue ? "CHECKOUT OVERDUE · NO LATE FEE" : "NORMAL CHECKOUT"}
                     </div>
 
                     <h3>
                       Normal
-                      Departure
+                      Checkout
                     </h3>
 
                     <p
@@ -2300,60 +2335,59 @@ const CheckOut: React.FC<CheckOutProps> = ({
                           1.6,
                       }}
                     >
-                      Expected check-out: {selectedGuest.expected_check_out_time?.slice(0, 5) ?? "13:00"} IST, with a {selectedGuest.checkout_grace_period_minutes ?? 20}-minute grace period.
+                      Expected check-out: {selectedGuest.expected_check_out_time?.slice(0, 5) ?? "13:00"} IST. Complete standard checkout with zero delay or late charges.
                     </p>
                   </button>
 
                   <button
-                    disabled={
-                      availableCheckoutType !== "DELAYED_CHECKOUT" ||
-                      Number(selectedGuest.delayed_checkout_hourly_rate ?? 0) <= 0
-                    }
+                    type="button"
                     onClick={() =>
-                      handleCheckoutType("DELAYED_CHECKOUT")
+                      setReCheckInTarget({
+                        booking_id: selectedGuest.booking_id,
+                        booking_reference: selectedGuest.booking_reference,
+                        room_id: selectedGuest.room_id,
+                        room_number: selectedGuest.room_number,
+                        bed_id: selectedGuest.bed_id,
+                        bed_number: selectedGuest.bed_number,
+                        allotment_ids: selectedGuest.bed_id
+                          ? [selectedGuest.allotment_id]
+                          : undefined,
+                        guest_label:
+                          selectedGuest.room_group_guests && selectedGuest.room_group_guests.length > 1
+                            ? selectedGuest.room_group_guests.map((g) => g.guest_name).join(", ")
+                            : selectedGuest.guest_name,
+                        actual_check_in_at: selectedGuest.actual_check_in_at,
+                        expected_check_out_date: selectedGuest.expected_check_out_date,
+                        expected_check_out_time: selectedGuest.expected_check_out_time,
+                        is_checkout_overdue: selectedGuest.is_checkout_overdue,
+                      })
                     }
                     style={{
                       textAlign: "left",
                       padding: 24,
                       borderRadius: 14,
-                      border:
-                        checkoutType === "DELAYED_CHECKOUT"
-                          ? "2px solid #b45309"
-                          : "1px solid #fed7aa",
-                      background: "#fff7ed",
-                      cursor:
-                        availableCheckoutType === "DELAYED_CHECKOUT" &&
-                        Number(selectedGuest.delayed_checkout_hourly_rate ?? 0) > 0
-                          ? "pointer"
-                          : "not-allowed",
-                      opacity:
-                        availableCheckoutType === "DELAYED_CHECKOUT" &&
-                        Number(selectedGuest.delayed_checkout_hourly_rate ?? 0) > 0
-                          ? 1
-                          : 0.55,
+                      border: "1px solid #bfdbfe",
+                      background: "#eff6ff",
+                      cursor: "pointer",
                     }}
                   >
                     <div
                       style={{
                         fontSize: 14,
                         fontWeight: 800,
-                        color: "#9a3412",
+                        color: "#1d4ed8",
                       }}
                     >
-                      DELAYED CHECK-OUT
+                      RE-CHECK-IN
                     </div>
-                    <h3>Late Departure</h3>
+                    <h3>Extend / Continue Stay</h3>
                     <p
                       style={{
                         color: "#64748b",
                         lineHeight: 1.6,
                       }}
                     >
-                      {Number(selectedGuest.delayed_checkout_hourly_rate ?? 0) > 0
-                        ? `${selectedGuest.checkout_grace_period_minutes ?? 20}-minute grace period after expected checkout, then ₹${Number(
-                            selectedGuest.delayed_checkout_hourly_rate
-                          ).toFixed(2)} per started hour. The charge is added to the final bill.`
-                        : "An Admin must configure the hourly fine for this room or bed in Room Customizations."}
+                      Extend this booking in-place with a new date and time schedule. Checks room/bed availability and updates stay charges without triggering housekeeping.
                     </p>
                   </button>
 
@@ -2802,9 +2836,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
                 <h2>
                   {checkoutType === "PRE_CHECKOUT"
                     ? "Confirm Pre Check-Out"
-                  : checkoutType === "DELAYED_CHECKOUT"
-                    ? "Confirm Delayed Check-Out"
-                    : "Confirm Scheduled Check-Out"}
+                    : "Confirm Normal Checkout"}
                 </h2>
 
                 {selectedGuest.is_final_checkout_group === false && (
@@ -2918,7 +2950,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
                     borderRadius:
                       8,
                     background:
-                      loading
+                      loading || !checkoutSettlementReady
                         ? "#94a3b8"
                         : "#1f4d36",
                     color:
@@ -2926,7 +2958,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
                     fontWeight:
                       800,
                     cursor:
-                      loading
+                      loading || !checkoutSettlementReady
                         ? "not-allowed"
                         : "pointer",
                   }}
@@ -2935,9 +2967,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
                     ? "PROCESSING..."
                     : checkoutType === "PRE_CHECKOUT"
                       ? "CONFIRM PRE CHECK-OUT"
-                      : checkoutType === "DELAYED_CHECKOUT"
-                        ? "CONFIRM DELAYED CHECK-OUT"
-                        : "CONFIRM SCHEDULED CHECK-OUT"}
+                      : "CONFIRM NORMAL CHECKOUT"}
                 </button>
               </div>
             )}
@@ -2973,9 +3003,7 @@ const CheckOut: React.FC<CheckOutProps> = ({
               >
                 {checkoutType === "PRE_CHECKOUT"
                   ? "Pre Check-Out"
-                  : checkoutType === "DELAYED_CHECKOUT"
-                    ? "Delayed Check-Out"
-                    : "Scheduled Check-Out"}{" "}
+                  : "Normal Checkout"}{" "}
                 completed
                 successfully.
                 <CheckoutEmailStatus
@@ -3227,10 +3255,30 @@ const CheckOut: React.FC<CheckOutProps> = ({
                 >
                   {loading
                     ? "Generating final bill automatically..."
-                    : userRole === "ADMIN"
-                      ? "The final bill will generate automatically after the authorized historical rate is confirmed."
-                      : "An ADMIN must authorize the historical rate before the final bill can be generated."}
+                    : legacyPricingRequired
+                      ? userRole === "ADMIN"
+                        ? "The final bill will generate automatically after the authorized historical rate is confirmed."
+                        : "An ADMIN must authorize the historical rate before the final bill can be generated."
+                      : "Click below to generate or retry the final bill."}
                 </p>
+                {!loading && !legacyPricingRequired && (
+                  <button
+                    type="button"
+                    onClick={() => void generateBill(completedCheckout.id)}
+                    style={{
+                      marginTop: 12,
+                      padding: "12px 22px",
+                      border: "none",
+                      borderRadius: 8,
+                      background: "#1f4d36",
+                      color: "#fff",
+                      fontWeight: 800,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {error ? "RETRY FINAL BILL" : "GENERATE FINAL BILL"}
+                  </button>
+                )}
               </div>
             )}
 
@@ -3265,8 +3313,20 @@ const CheckOut: React.FC<CheckOutProps> = ({
                   >
                     {billPdfStatus?.saving
                       ? "SAVING PDF..."
-                      : "PRINT / SAVE PDF"}
+                      : window.electronAPI?.saveBillPdf
+                        ? "PRINT / SAVE PDF"
+                        : "PRINT"}
                   </button>
+                  {!window.electronAPI?.saveBillPdf && (
+                    <button
+                      type="button"
+                      onClick={() => void saveBillPdf(generatedBill)}
+                      disabled={billPdfStatus?.saving}
+                      className="final-bill-print-button"
+                    >
+                      {billPdfStatus?.saving ? "SAVING PDF..." : "SAVE PDF"}
+                    </button>
+                  )}
                 </div>
                 {billPdfStatus?.billNumber === generatedBill.bill_number && (
                   <div
@@ -3450,23 +3510,6 @@ const CheckOut: React.FC<CheckOutProps> = ({
                           <td>{Number(generatedBill.other_relation_charges || 0).toFixed(2)}</td>
                         </tr>
                       )}
-                      {(generatedBill.delayed_checkout_charges || 0) > 0 &&
-                        generatedBill.delayed_checkout_units
-                          ?.filter((unit) => unit.amount > 0)
-                          .map((unit) => (
-                            <tr key={`delayed-${unit.unit_key}`}>
-                              <td>Delayed check-out fine</td>
-                              <td>
-                                {unit.room_number}
-                                {unit.bed_number !== null
-                                  ? ` / Bed ${unit.bed_number}`
-                                  : ""}{" "}
-                                · {unit.billable_hours} hour(s) × ₹
-                                {Number(unit.hourly_rate).toFixed(2)}
-                              </td>
-                              <td>₹{Number(unit.amount).toFixed(2)}</td>
-                            </tr>
-                          ))}
                       <tr>
                         <td>Food charges</td>
                         <td>—</td>
@@ -3515,6 +3558,20 @@ const CheckOut: React.FC<CheckOutProps> = ({
             )}
 
         </>
+      )}
+      {reCheckInTarget && (
+        <ReCheckInModal
+          target={reCheckInTarget}
+          onClose={() => setReCheckInTarget(null)}
+          onCompleted={(result) => {
+            setReCheckInTarget(null);
+            setSelectedGuest(null);
+            setCheckoutType(null);
+            setPreCheckoutStep(null);
+            setSuccess(result.message);
+            void loadEligibleGuests();
+          }}
+        />
       )}
     </div>
   );

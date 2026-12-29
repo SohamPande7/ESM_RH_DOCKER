@@ -14,7 +14,7 @@ export interface CheckoutSettlementQuote {
   original_amount: number;
   original_paid: number;
   is_credit_memo: boolean;
-  delayed_checkout_charges: number;
+  credit_memo_amount?: number;
   total_additional_charges: number;
   total_payable: number;
   settlement_paid: number;
@@ -184,8 +184,7 @@ export default function CheckoutSettlementStep({
   const money = (value: number) => `₹${Number(value).toFixed(2)}`;
 
   if (!quote && !error) return null;
-  if (quote && quote.delayed_checkout_charges <= 0 &&
-      (quote.is_credit_memo || quote.amount_due <= 0)) return null;
+  if (quote && quote.amount_due <= 0) return null;
 
   return (
     <section className="checkout-settlement-step" aria-label="Checkout payment">
@@ -197,14 +196,13 @@ export default function CheckoutSettlementStep({
         <>
           <div className="checkout-settlement-summary">
             {quote.is_credit_memo ? (
-              <span>Credit Memo booking (not due at checkout) <strong>{money(quote.original_amount)}</strong></span>
+              <span>Credit Memo covered <strong>{money(quote.credit_memo_amount ?? quote.original_amount)}</strong></span>
             ) : (
               <>
                 <span>Original charges <strong>{money(quote.original_amount)}</strong></span>
                 <span>Original payments <strong>{money(quote.original_paid)}</strong></span>
               </>
             )}
-            {quote.delayed_checkout_charges > 0 && <span>Delayed checkout <strong>{money(quote.delayed_checkout_charges)}</strong></span>}
             <span>Total payable <strong>{money(quote.total_payable)}</strong></span>
             <span>Outstanding <strong>{money(quote.amount_due)}</strong></span>
           </div>

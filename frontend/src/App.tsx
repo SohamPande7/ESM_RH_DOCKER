@@ -1310,13 +1310,8 @@ function AppContent() {
                 : []
             ),
           ];
-          if (bookingDocuments.length > 0) {
+          if (bookingDocuments.length > 0 && window.electronAPI?.saveBookingDocuments) {
             try {
-              if (!window.electronAPI?.saveBookingDocuments) {
-                throw new Error(
-                  "Local document copies can only be saved from the desktop app."
-                );
-              }
               const localDocuments = await Promise.all(
                 bookingDocuments.map(async ({
                   personType,
@@ -1596,13 +1591,8 @@ function AppContent() {
             : []
         ),
       ];
-      if (bookingDocuments.length > 0) {
+      if (bookingDocuments.length > 0 && window.electronAPI?.saveBookingDocuments) {
         try {
-          if (!window.electronAPI?.saveBookingDocuments) {
-            throw new Error(
-              "Local document copies can only be saved from the desktop app."
-            );
-          }
           const localDocuments = await Promise.all(
             bookingDocuments.map(async ({
               personType,

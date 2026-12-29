@@ -2,7 +2,7 @@ export interface CheckoutSettlementQuote {
   original_amount: number;
   original_paid: number;
   is_credit_memo: boolean;
-  delayed_checkout_charges: number;
+  credit_memo_amount: number;
   total_additional_charges: number;
   total_payable: number;
   settlement_paid: number;
@@ -17,22 +17,26 @@ export function calculateCheckoutSettlement(
   originalAmount: number,
   originalPaid: number,
   settlementPaid: number,
-  delayedCheckoutCharges: number,
   isCreditMemo = false,
+  creditMemoAmount?: number,
 ): CheckoutSettlementQuote {
   const original = roundCheckoutMoney(originalAmount);
   const paid = roundCheckoutMoney(originalPaid);
-  const late = roundCheckoutMoney(Math.max(0, delayedCheckoutCharges));
-  const totalPayable = roundCheckoutMoney((isCreditMemo ? 0 : original) + late);
-  const amountDue = Math.max(0, roundCheckoutMoney(totalPayable - (isCreditMemo ? 0 : paid) - settlementPaid));
+  const settled = roundCheckoutMoney(settlementPaid);
+  const rawCreditMemo = isCreditMemo
+    ? Math.max(0, roundCheckoutMoney(creditMemoAmount ?? original))
+    : 0;
+  const coveredCreditMemo = Math.min(original, rawCreditMemo);
+  const totalPayable = Math.max(0, roundCheckoutMoney(original - coveredCreditMemo));
+  const amountDue = Math.max(0, roundCheckoutMoney(totalPayable - paid - settled));
   return {
     original_amount: original,
     original_paid: paid,
     is_credit_memo: isCreditMemo,
-    delayed_checkout_charges: late,
-    total_additional_charges: late,
+    credit_memo_amount: coveredCreditMemo,
+    total_additional_charges: 0,
     total_payable: totalPayable,
-    settlement_paid: roundCheckoutMoney(settlementPaid),
+    settlement_paid: settled,
     amount_due: amountDue,
   };
 }

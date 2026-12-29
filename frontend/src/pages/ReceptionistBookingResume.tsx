@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { createPortal } from "react-dom";
 import { apiFetch } from "../api";
 import { printInvoiceDocument, withInvoicePrintScope } from "../invoicePrint";
+import { generateStructuredPdfBytes, triggerBrowserPrintWithTitle } from "../browserPdf";
+import { autoSavePdfToServer, syncBookingDocumentsToServer } from "../documentAutoSave";
 import { formatExpectedStay } from "../stayTimes";
 import Invoice, { type InvoiceData, type InvoiceType } from "./Invoice";
 import { isBedRoom } from "./receptionistGuests";
@@ -128,14 +130,60 @@ export default function ReceptionistBookingResume({
   const invoiceNumber = (alternateCopy ?? data?.invoice)?.invoice_number;
   const bookingReference = data?.booking.booking_reference;
   const confirmed = data?.current_step === "CONFIRMED";
+  const hasDesktopInvoicePdf = Boolean(window.electronAPI?.saveInvoicePdf);
   const pdf = invoicePdf?.number === invoiceNumber && invoicePdf?.copyId === copyId ? invoicePdf : undefined;
-  const savingConfirmedPdf = confirmed && !pdf?.path && !pdf?.error;
+  const savingConfirmedPdf = confirmed && hasDesktopInvoicePdf && !pdf?.path && !pdf?.error;
   const saveInvoicePdf = useCallback(async () => {
     if (!confirmed || !invoiceNumber || !bookingReference) return;
+    if (!window.electronAPI?.saveInvoicePdf) {
+      if (!data) return;
+      try {
+        const activeInv = alternateCopy ?? data.invoice;
+        const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+          title: activeInv?.invoice_type === "CREDIT_MEMO" ? "CREDIT MEMO" : "CASH MEMO / INVOICE",
+          subtitle: `Invoice No: ${invoiceNumber}`,
+          fileName: invoiceNumber,
+          footerLabel: `Invoice: ${invoiceNumber} · Booking: ${bookingReference}`,
+          meta: [
+            ["Booking Reference", bookingReference],
+            ["Invoice Date", activeInv?.invoice_date ?? "—"],
+            ["Applicant / Guest", data.booking.service_member?.full_name || data.booking.guests[0]?.guest_name || "—"],
+            ["Stay Dates", `${data.booking.check_in_date} to ${data.booking.check_out_date}`],
+          ],
+          sections: [
+            {
+              heading: "Accommodations",
+              table: {
+                headers: ["Guest", "Room / Bed", "Category", "Guest Type"],
+                rows: data.accepted_accommodation.map((item) => [
+                  item.guest_name,
+                  item.bed_number == null ? item.room_number : `${item.room_number} · Bed ${item.bed_number}`,
+                  item.category_name,
+                  item.guest_type ?? data.pricing?.guestType ?? "—",
+                ]),
+              },
+            },
+            {
+              heading: "Payment Summary",
+              pairs: [
+                ["Invoice Amount", money(Number(activeInv?.amount ?? data.payment?.amount ?? 0))],
+                ["Total Booking Amount", money(Number(data.pricing?.totalAmount ?? activeInv?.amount ?? 0))],
+                ["Payment Method", String((alternateCopy ?? data.payment)?.payment_method ?? "—")],
+                ["Transaction / Ref", String((alternateCopy ?? data.payment)?.transaction_number ?? "—")],
+              ],
+            },
+          ],
+        });
+        await autoSavePdfToServer("invoices", fileName, pdfBytes);
+        await syncBookingDocumentsToServer(bookingId);
+      } catch (failure) {
+        console.warn("Browser invoice auto-save skipped:", failure);
+      }
+      return;
+    }
     setInvoicePdf({ number: invoiceNumber, copyId });
     try {
       const electronApi = window.electronAPI;
-      if (!electronApi?.saveInvoicePdf) throw new Error("Open this booking in the ESM Rest House desktop app to save the PDF.");
       const saved = await withInvoicePrintScope(() =>
         electronApi.saveInvoicePdf(invoiceNumber, bookingReference, copyId)
       );
@@ -143,7 +191,7 @@ export default function ReceptionistBookingResume({
     } catch (failure) {
       setInvoicePdf({ number: invoiceNumber, copyId, error: errorMessage(failure) });
     }
-  }, [confirmed, invoiceNumber, bookingReference, copyId]);
+  }, [confirmed, invoiceNumber, bookingReference, copyId, data, alternateCopy, bookingId]);
   useEffect(() => {
     const task = window.setTimeout(() => void saveInvoicePdf(), 0);
     return () => window.clearTimeout(task);
@@ -406,6 +454,10 @@ export default function ReceptionistBookingResume({
       });
       return;
     }
+    if (invoiceNumber) {
+      triggerBrowserPrintWithTitle(invoiceNumber, printInvoiceDocument);
+      return;
+    }
     printInvoiceDocument();
   };
   const invoiceFields = <>
@@ -417,12 +469,13 @@ export default function ReceptionistBookingResume({
 
   if (actionsOnly) return <form className="receptionist-static-actions receptionist-resume-actions-only" onSubmit={saveStep}>
     <span role={error ? "alert" : "status"}>
-      {error || notice || (confirmed && pdf?.error ? `Invoice PDF could not be saved. ${pdf.error}` : confirmed && !pdf?.path ? "Saving invoice PDF…" : "")}
+      {error || notice || (confirmed && hasDesktopInvoicePdf && pdf?.error ? `Invoice PDF could not be saved. ${pdf.error}` : confirmed && hasDesktopInvoicePdf && !pdf?.path ? "Saving invoice PDF…" : confirmed && !hasDesktopInvoicePdf ? "Booking confirmed. Use Print / Save PDF Invoice to save a copy, then click Done." : "")}
     </span>
     {receipt && !confirmed && <button type="button" className="secondary-action" disabled={busy} onClick={() => previewDialog.current?.showModal()}>Preview Invoice</button>}
     {receipt && !confirmed && <button type="submit" className="primary-action" disabled={busy || reloadRequired}>Book</button>}
-    {confirmed && <button type="button" className="secondary-action" disabled={busy || !pdf?.path} onClick={printInvoice}>Print Invoice</button>}
-    {confirmed && pdf?.error && <button type="button" className="secondary-action" disabled={busy} onClick={() => void saveInvoicePdf()}>Retry PDF Save</button>}
+    {confirmed && <button type="button" className="secondary-action" disabled={busy || (hasDesktopInvoicePdf && !pdf?.path)} onClick={printInvoice}>{hasDesktopInvoicePdf ? "Print Invoice" : "Print / Save PDF Invoice"}</button>}
+    {confirmed && !hasDesktopInvoicePdf && bookingReference && <button type="button" className="primary-action" disabled={busy} onClick={() => onConfirmed(bookingReference)}>Done</button>}
+    {confirmed && hasDesktopInvoicePdf && pdf?.error && <button type="button" className="secondary-action" disabled={busy} onClick={() => void saveInvoicePdf()}>Retry PDF Save</button>}
     {reloadRequired && <button type="button" className="secondary-action" disabled={busy} onClick={reload}>Refresh Booking</button>}
     {!confirmed && step !== "AWAITING_APPROVAL" &&
       !receipt &&
@@ -550,8 +603,8 @@ export default function ReceptionistBookingResume({
       {backButton}
       {reloadRequired && <button type="button" className="secondary-action" disabled={busy} onClick={reload}>Refresh Booking</button>}
       {receipt && !confirmed && <button type="button" className="secondary-action" disabled={busy} onClick={() => previewDialog.current?.showModal()}>Preview Invoice</button>}
-      {receipt && pdf?.path && <button type="button" className="secondary-action" disabled={busy} onClick={printInvoice}>Print Invoice</button>}
-      {receipt && pdf?.error && <button type="button" className="secondary-action" disabled={busy} onClick={() => void saveInvoicePdf()}>Retry PDF Save</button>}
+      {receipt && (pdf?.path || !hasDesktopInvoicePdf) && <button type="button" className="secondary-action" disabled={busy} onClick={printInvoice}>{hasDesktopInvoicePdf ? "Print Invoice" : "Print / Save PDF Invoice"}</button>}
+      {receipt && hasDesktopInvoicePdf && pdf?.error && <button type="button" className="secondary-action" disabled={busy} onClick={() => void saveInvoicePdf()}>Retry PDF Save</button>}
       {confirmed ? <button type="button" className="primary-action" disabled={busy || savingConfirmedPdf} onClick={() => onConfirmed(booking.booking_reference)}>New Booking</button>
         : step !== "AWAITING_APPROVAL" && <button type="submit" className="primary-action" disabled={busy || reloadRequired || (selecting && !allAssigned) ||
           (step === "PAYMENT" && !paymentReady) || (step === "ROOM_LOCKED" && !receipt)}>{busy ? "Saving…" : actionLabel}</button>}

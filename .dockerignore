@@ -1,0 +1,18 @@
+**/node_modules
+**/dist
+.git
+.github
+**/.env
+**/.env.*
+!**/*.env.example
+Database Backups
+Checkout Bills
+Checkout Feedback
+Refund Memo
+Reports
+invoice
+output
+datasets
+git
+*.md
+*.ps1

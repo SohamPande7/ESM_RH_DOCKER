@@ -12,6 +12,7 @@ test("receptionist audit activity mapping identifies workflow actions", () => {
   assert.equal(getActivityType("PUT", "/api/bookings/11111111-1111-4111-8111-111111111111"), "BOOKING_MODIFIED");
   assert.equal(getActivityType("POST", "/api/check-ins/room"), "CHECK_IN");
   assert.equal(getActivityType("POST", "/api/check-ins/bed"), "BED_WISE_CHECK_IN");
+  assert.equal(getActivityType("POST", "/api/check-outs/re-check-in"), "RE_CHECK_IN");
   assert.equal(getActivityType("POST", "/api/refunds/pre-checkout"), "REFUND_MEMO_SAVED");
   assert.equal(getActivityType("POST", "/api/refunds/11111111-1111-4111-8111-111111111111/process"), "REFUND_PROCESSED");
 });

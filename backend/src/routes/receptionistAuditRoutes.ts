@@ -58,6 +58,7 @@ router.get("/overview", async (_req: Request, res: Response) => {
          COUNT(*) FILTER (WHERE activity_type = 'BOOKING_CREATED')::int AS todays_bookings_created,
          COUNT(*) FILTER (WHERE activity_type = 'BOOKING_CANCELLED')::int AS todays_booking_cancellations,
          COUNT(*) FILTER (WHERE activity_type IN ('CHECK_IN', 'BED_WISE_CHECK_IN'))::int AS todays_check_ins,
+         COUNT(*) FILTER (WHERE activity_type = 'RE_CHECK_IN')::int AS todays_re_check_ins,
          COUNT(*) FILTER (WHERE activity_type IN ('CHECK_OUT', 'BED_WISE_CHECK_OUT'))::int AS todays_check_outs,
          COUNT(*) FILTER (WHERE activity_type = 'PAYMENT_RECEIVED')::int AS todays_payment_count,
          COALESCE(SUM(NULLIF(details->>'amount', '')::numeric)

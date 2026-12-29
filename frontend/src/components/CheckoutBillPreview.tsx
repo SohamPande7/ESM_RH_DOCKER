@@ -1,4 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { downloadFinalBillPdf, generateFinalBillPdfBytes, printElementCleanly } from "../browserPdf";
+import { autoSavePdfToServer } from "../documentAutoSave";
 import { formatTime } from "./cancellationFormat";
 import BrandLogo from "./BrandLogo";
 import "./CheckoutHousekeepingStep.css";
@@ -34,7 +36,6 @@ export interface CheckoutBillPreviewData {
   payment_method?: string | null;
   original_amount_paid?: number | string;
   additional_amount_paid?: number | string;
-  delayed_checkout_charges?: number | string;
   amount_paid?: number | string;
   credit_memo_settlement_details?: Array<{
     payment_date: string;
@@ -62,22 +63,53 @@ function CheckoutBillPreview({
 }: CheckoutBillPreviewProps) {
   const [saving, setSaving] = useState(false);
   const [savedPath, setSavedPath] = useState("");
+  const [autoSavedPath, setAutoSavedPath] = useState("");
   const [error, setError] = useState("");
   const savedDialog = useRef<HTMLDialogElement>(null);
+  const printableRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (window.electronAPI?.saveBillPdf) return;
+    let active = true;
+    void (async () => {
+      try {
+        const { fileName, pdfBytes } = await generateFinalBillPdfBytes(bill);
+        const saved = await autoSavePdfToServer("bills", fileName, pdfBytes);
+        if (active && saved) setAutoSavedPath(saved.relativePath);
+      } catch (autoError) {
+        console.warn("Final bill auto-save skipped:", autoError);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [bill]);
+
+  const printBill = () => {
+    void printElementCleanly(printableRef.current, bill.bill_number);
+  };
 
   const savePdf = async () => {
     setSaving(true);
     setError("");
     try {
-      if (!window.electronAPI?.saveBillPdf) {
-        throw new Error("Final bill PDF saving requires the desktop app.");
+      if (window.electronAPI?.saveBillPdf) {
+        const saved = await window.electronAPI.saveBillPdf(
+          bill.bill_number,
+          userRole === "ADMIN"
+        );
+        setSavedPath(saved.filePath);
+        savedDialog.current?.showModal();
+        return;
       }
 
-      const saved = await window.electronAPI.saveBillPdf(
-        bill.bill_number,
-        userRole === "ADMIN"
-      );
-      setSavedPath(saved.filePath);
+      const fileName = await downloadFinalBillPdf(bill);
+      if (!autoSavedPath) {
+        const { pdfBytes } = await generateFinalBillPdfBytes(bill);
+        const saved = await autoSavePdfToServer("bills", fileName, pdfBytes);
+        if (saved) setAutoSavedPath(saved.relativePath);
+      }
+      setSavedPath(fileName);
       savedDialog.current?.showModal();
     } catch (saveError) {
       console.error("Checkout bill PDF save failed:", saveError);
@@ -105,7 +137,7 @@ function CheckoutBillPreview({
             <h1 id="checkout-bill-title">Final Bill Preview</h1>
           </div>
           <div className="checkout-followup-actions">
-            <button type="button" className="checkout-followup-secondary" onClick={() => window.print()}>
+            <button type="button" className="checkout-followup-secondary" onClick={printBill}>
               Print
             </button>
             <button
@@ -120,8 +152,13 @@ function CheckoutBillPreview({
         </div>
 
         {error && <p className="checkout-followup-error" role="alert">{error}</p>}
+        {!error && autoSavedPath && (
+          <p role="status" style={{ margin: "0 0 10px", fontSize: 12.5, color: "#047857" }}>
+            Auto-saved: <code>{autoSavedPath}</code>
+          </p>
+        )}
 
-        <article className="checkout-followup-bill-printable">
+        <article ref={printableRef} className="checkout-followup-bill-printable">
           <header className="checkout-followup-bill-header">
             <div className="checkout-followup-bill-brand">
               <BrandLogo />
@@ -176,9 +213,6 @@ function CheckoutBillPreview({
             <tbody>
               <tr><td>Accommodation charges</td><td>{money(bill.room_charges)}</td></tr>
               <tr><td>Food charges</td><td>{money(bill.food_charges)}</td></tr>
-              {Number(bill.delayed_checkout_charges ?? 0) > 0 && (
-                <tr><td>Late checkout charges</td><td>{money(bill.delayed_checkout_charges ?? 0)}</td></tr>
-              )}
               <tr><td>Other charges</td><td>{money(bill.other_charges)}</td></tr>
               <tr><td>Discount</td><td>−{money(bill.discount_amount)}</td></tr>
             </tbody>

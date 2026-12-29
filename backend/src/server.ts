@@ -31,6 +31,8 @@ import { startDailyReportScheduler } from "./services/dailyReport.js";
 import addressRoutes from "./routes/addressRoutes.js";
 import receptionistAuditRoutes from "./routes/receptionistAuditRoutes.js";
 import creditMemoSettlementRoutes from "./routes/creditMemoSettlementRoutes.js";
+import documentStorageRoutes from "./routes/documentStorageRoutes.js";
+import { ensureDocumentStorageDirs } from "./services/documentStorage.js";
 
 const app = express();
 const PORT = process.env.PORT ? Number(process.env.PORT) : 5000;
@@ -43,7 +45,11 @@ const corsOrigins = process.env.CORS_ORIGIN
 app.use(cors({
     origin: corsOrigins?.length ? corsOrigins : "*",
 }));
-app.use(express.json());
+const defaultJsonParser = express.json();
+app.use((req, res, next) => {
+    if (req.path === "/api/documents/auto-save") return next();
+    return defaultJsonParser(req, res, next);
+});
 app.use("/api", captureReceptionistActivity);
 app.use("/api/auth", authRoutes);
 
@@ -105,11 +111,18 @@ app.use(
   "/api/lost-and-found",
   lostAndFoundRoutes
 );
+app.use("/api/documents", documentStorageRoutes);
 
 app.listen(PORT, HOST, () => {
     console.log(
         `ESM Rest House Backend running on port ${PORT}`
     );
+    try {
+        const docsDir = ensureDocumentStorageDirs();
+        console.log(`Document auto-save directory ready: ${docsDir}`);
+    } catch (error) {
+        console.error("Failed to initialize document auto-save directories:", error);
+    }
     const interruptStaleSessions = async () => {
         try {
             await markInterruptedReceptionistSessions(pool);

@@ -58,15 +58,55 @@ export async function completeExpiredHousekeepingCycles(
 
   const result = await db.query<{ room_id: string }>(
     `
-    UPDATE room_housekeeping_cycles
-    SET state = 'COMPLETED',
-        completed_at = auto_available_at,
-        completion_type = 'AUTOMATIC',
-        updated_at = CURRENT_TIMESTAMP
-    WHERE state = 'CLEANING'
-      AND auto_available_at <= CURRENT_TIMESTAMP
-      ${roomIds ? "AND room_id = ANY($1::uuid[])" : ""}
-    RETURNING room_id
+    WITH expired AS (
+      UPDATE room_housekeeping_cycles
+      SET state = 'COMPLETED',
+          completed_at = auto_available_at,
+          completion_type = 'AUTOMATIC',
+          updated_at = CURRENT_TIMESTAMP
+      WHERE state = 'CLEANING'
+        AND auto_available_at <= CURRENT_TIMESTAMP
+        ${roomIds ? "AND room_id = ANY($1::uuid[])" : ""}
+      RETURNING room_id
+    ),
+    updated_rooms AS (
+      UPDATE rooms room
+      SET room_status = CASE
+        WHEN EXISTS (
+          SELECT 1
+          FROM allotments allotment
+          WHERE allotment.room_id = room.id
+            AND allotment.allotment_status = 'ALLOTTED'
+            AND EXISTS (
+              SELECT 1 FROM check_ins checkin
+              WHERE checkin.allotment_id = allotment.id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM check_outs checkout
+              WHERE checkout.allotment_id = allotment.id
+            )
+        ) THEN 'OCCUPIED'
+        WHEN EXISTS (
+          SELECT 1
+          FROM allotments allotment
+          WHERE allotment.room_id = room.id
+            AND allotment.allotment_status = 'ALLOTTED'
+            AND NOT EXISTS (
+              SELECT 1 FROM check_outs checkout
+              WHERE checkout.allotment_id = allotment.id
+            )
+        ) THEN 'BOOKED'
+        ELSE 'AVAILABLE'
+      END,
+      updated_at = CURRENT_TIMESTAMP
+      FROM expired
+      WHERE room.id = expired.room_id
+        AND UPPER(COALESCE(room.room_status, '')) IN ('NEEDS_CLEANING', 'CLEANING')
+        AND UPPER(COALESCE(room.room_status, '')) <> 'STORE'
+        AND NOT COALESCE(room.is_under_maintenance, FALSE)
+      RETURNING room.id
+    )
+    SELECT room_id FROM expired
     `,
     roomIds ? [roomIds] : [],
   );

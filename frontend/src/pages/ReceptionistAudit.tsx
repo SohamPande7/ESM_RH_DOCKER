@@ -20,6 +20,7 @@ interface AuditOverview {
   todays_bookings_created: number;
   todays_booking_cancellations: number;
   todays_check_ins: number;
+  todays_re_check_ins?: number;
   todays_check_outs: number;
   todays_payment_count: number;
   todays_payment_amount: number | string;
@@ -92,6 +93,7 @@ const activityOptions = [
   "BOOKING_MODIFIED",
   "BOOKING_CANCELLED",
   "CHECK_IN",
+  "RE_CHECK_IN",
   "CHECK_OUT",
   "BED_WISE_CHECK_IN",
   "BED_WISE_CHECK_OUT",
@@ -407,6 +409,7 @@ function ReceptionistAudit({ user, initialTab, onBack, onLogout }: Props) {
       ["Bookings Created", overview.todays_bookings_created],
       ["Booking Cancellations", overview.todays_booking_cancellations],
       ["Check-ins", overview.todays_check_ins],
+      ["Re-Check-ins", overview.todays_re_check_ins ?? 0],
       ["Check-outs", overview.todays_check_outs],
       ["Today's Payments", `${overview.todays_payment_count} · ${money(overview.todays_payment_amount)}`],
       ["Today's Processed Refunds", `${overview.todays_refund_count} · ${money(overview.todays_refund_amount)}`],

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "../api";
+import { generateStructuredPdfBytes } from "../browserPdf";
+import { autoSavePdfToServer } from "../documentAutoSave";
 import AppModal from "../components/AppModal";
 import BrandLogo from "../components/BrandLogo";
 import { useLanguage } from "../i18n/LanguageContext";
@@ -62,7 +64,7 @@ interface DailyReportData {
   totals: OccupancyTotals;
   genderTotals?: { male: number; female: number };
   activity: {
-    eventType: "CHECK_IN" | "CHECK_OUT";
+    eventType: "CHECK_IN" | "CHECK_OUT" | "RE_CHECK_IN";
     eventTime: string;
     bookingReference: string;
     guestName: string;
@@ -285,13 +287,107 @@ function DailyReport({ user, onBack, onFinancialReport, initialReportType }: Dai
         }
         if (!cancelled) {
           if (reportType === "DAILY") {
-            setReport(data as DailyReportData);
+            const dailyData = data as DailyReportData;
+            setReport(dailyData);
             setRoomFinancialReport(null);
             setAnnualReport(null);
+            if (!window.electronAPI?.savePrintablePdf) {
+              void (async () => {
+                try {
+                  const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+                    title: "DAILY REPORT",
+                    subtitle: `Date: ${dailyData.reportDate}`,
+                    fileName: `DAILY-Report-${dailyData.reportDate}`,
+                    footerLabel: `Daily Report · ${dailyData.reportDate}`,
+                    meta: [
+                      ["Report Date", dailyData.reportDate],
+                      ["Total Guests", String(dailyData.totals.guests)],
+                      ["Total Payments", `₹${Number(dailyData.payments.total || 0).toFixed(2)}`],
+                      ["Cash / UPI", `₹${Number(dailyData.payments.cash || 0).toFixed(2)} / ₹${Number(dailyData.payments.upi || 0).toFixed(2)}`],
+                    ],
+                    sections: [
+                      {
+                        heading: "Room Occupancy & Receipts",
+                        table: {
+                          headers: ["Room", "Category", "Guests", "Amount (₹)", "Additional (₹)"],
+                          alignRightCols: [2, 3, 4],
+                          rows: dailyData.rooms.map((r) => [
+                            r.roomNumber,
+                            r.category,
+                            String(r.guests),
+                            Number(r.amount || 0).toFixed(2),
+                            Number(r.additionalAmount || 0).toFixed(2),
+                          ]),
+                        },
+                      },
+                      ...(dailyData.activity.length > 0
+                        ? [{
+                            heading: "Activity (Check-In / Check-Out / Re-Check-In)",
+                            table: {
+                              headers: ["Event", "Booking", "Guest", "Room", "Remarks"],
+                              rows: dailyData.activity.map((a) => [
+                                a.eventType.replaceAll("_", " "),
+                                a.bookingReference,
+                                a.guestName,
+                                a.bedNumber == null ? a.roomNumber : `${a.roomNumber} / Bed ${a.bedNumber}`,
+                                a.remarks || "—",
+                              ]),
+                            },
+                          }]
+                        : []),
+                    ],
+                  });
+                  await autoSavePdfToServer("reports", fileName, pdfBytes);
+                } catch (autoErr) {
+                  console.warn("Daily report auto-save skipped:", autoErr);
+                }
+              })();
+            }
           } else {
-            setRoomFinancialReport(data as RoomFinancialReportData);
+            const rfData = data as RoomFinancialReportData;
+            setRoomFinancialReport(rfData);
             setReport(null);
             setAnnualReport(null);
+            if (!window.electronAPI?.savePrintablePdf) {
+              void (async () => {
+                try {
+                  const baseName = reportType === "ANNUAL"
+                    ? `Annual-Report-${financialYearStart}-${financialYearStart + 1}`
+                    : `${reportType}-Report-${date}`;
+                  const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+                    title: `${reportType} FINANCIAL REPORT`,
+                    subtitle: `${rfData.periodStart} to ${rfData.periodEnd}`,
+                    fileName: baseName,
+                    footerLabel: `${reportType} Report · ${rfData.periodStart} to ${rfData.periodEnd}`,
+                    meta: [
+                      ["Period", `${rfData.periodStart} to ${rfData.periodEnd}`],
+                      ["Total Receipts", `₹${Number(rfData.totals.totalReceipts || 0).toFixed(2)}`],
+                      ["Cancellation Refunds", `₹${Number(rfData.totals.cancellationRefunds || 0).toFixed(2)}`],
+                      ["Net Receipts", `₹${Number(rfData.totals.netReceipts || 0).toFixed(2)}`],
+                    ],
+                    sections: [
+                      {
+                        heading: "Room Financial Breakdown",
+                        table: {
+                          headers: ["Room", "Category", "Cash (₹)", "Online (₹)", "Net (₹)"],
+                          alignRightCols: [2, 3, 4],
+                          rows: rfData.rooms.map((r) => [
+                            r.roomNumber,
+                            r.categoryName,
+                            Number(r.cash || 0).toFixed(2),
+                            Number(r.online || 0).toFixed(2),
+                            Number(r.netReceipts || 0).toFixed(2),
+                          ]),
+                        },
+                      },
+                    ],
+                  });
+                  await autoSavePdfToServer("reports", fileName, pdfBytes);
+                } catch (autoErr) {
+                  console.warn("Financial report auto-save skipped:", autoErr);
+                }
+              })();
+            }
           }
           hasReport.current = true;
           setLastUpdated(new Date());
@@ -335,6 +431,36 @@ function DailyReport({ user, onBack, onFinancialReport, initialReportType }: Dai
               "payment-transactions",
               `${paymentPrint.monthDate}-${paymentPrint.method}-Transactions`
             );
+          } else {
+            const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+              title: `${paymentPrint.method} PAYMENT TRANSACTIONS`,
+              subtitle: paymentPrint.monthLabel,
+              fileName: `${paymentPrint.monthDate}-${paymentPrint.method}-Transactions`,
+              footerLabel: `${paymentPrint.method} Transactions · ${paymentPrint.monthLabel}`,
+              meta: [
+                ["Month", paymentPrint.monthLabel],
+                ["Method", paymentPrint.method],
+                ["Transactions", String(paymentPrint.transactions.length)],
+                ["Total", `₹${Number(paymentPrint.total || 0).toFixed(2)}`],
+              ],
+              sections: [
+                {
+                  heading: "Transactions",
+                  table: {
+                    headers: ["Date", "Time", "Booking", "Guest", "Amount (₹)"],
+                    alignRightCols: [4],
+                    rows: paymentPrint.transactions.map((t) => [
+                      t.paymentDate,
+                      t.paymentTime,
+                      t.bookingReference,
+                      t.guestName,
+                      Number(t.amount || 0).toFixed(2),
+                    ]),
+                  },
+                },
+              ],
+            });
+            await autoSavePdfToServer("payment-transactions", fileName, pdfBytes);
           }
         } catch (saveError) {
           setError(
@@ -846,6 +972,10 @@ function DailyReport({ user, onBack, onFinancialReport, initialReportType }: Dai
               <span>{countSummary(report.summaries.dormitoryOccupancy)}</span>
             </div>
             <div>
+              <strong>{language === "mr" ? "री-चेक-इन" : "RE-CHECK-INS"}</strong>
+              <span>{report.activity.filter((item) => item.eventType === "RE_CHECK_IN").length}</span>
+            </div>
+            <div>
               <strong>{language === "mr" ? "एकूण अतिथी" : "TOTAL GUESTS"}</strong>
               <span>{report.totals.guests}</span>
             </div>
@@ -854,11 +984,11 @@ function DailyReport({ user, onBack, onFinancialReport, initialReportType }: Dai
             <h2>
               {reportType === "DAILY"
                 ? language === "mr"
-                  ? "मागील २४ तासांतील चेक-इन / चेक-आउट"
-                  : "CHECK-IN / CHECK-OUT — PREVIOUS 24 HOURS"
+                  ? "मागील २४ तासांतील चेक-इन / री-चेक-इन / चेक-आउट"
+                  : "CHECK-IN / RE-CHECK-IN / CHECK-OUT — PREVIOUS 24 HOURS"
                 : language === "mr"
-                  ? `${reportTypeLabel} कालावधीतील चेक-इन / चेक-आउट`
-                  : `CHECK-IN / CHECK-OUT — ${reportTypeLabel} PERIOD`}
+                  ? `${reportTypeLabel} कालावधीतील चेक-इन / री-चेक-इन / चेक-आउट`
+                  : `CHECK-IN / RE-CHECK-IN / CHECK-OUT — ${reportTypeLabel} PERIOD`}
             </h2>
             <table>
               <thead>
@@ -879,7 +1009,9 @@ function DailyReport({ user, onBack, onFinancialReport, initialReportType }: Dai
                     <td>
                       {item.eventType === "CHECK_IN"
                         ? language === "mr" ? "चेक-इन" : "Check-in"
-                        : language === "mr" ? "चेक-आउट" : "Check-out"}
+                        : item.eventType === "RE_CHECK_IN"
+                          ? language === "mr" ? "री-चेक-इन" : "Re-Check-in"
+                          : language === "mr" ? "चेक-आउट" : "Check-out"}
                     </td>
                     <td>{item.bookingReference}</td>
                     <td>{item.guestName}</td>

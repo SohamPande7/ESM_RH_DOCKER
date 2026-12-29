@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import "../App.css";
 import BrandLogo from "../components/BrandLogo";
 import { printInvoiceDocument, withInvoicePrintScope } from "../invoicePrint";
+import { generateStructuredPdfBytes, triggerBrowserPrintWithTitle } from "../browserPdf";
+import { autoSavePdfToServer, syncBookingDocumentsToServer } from "../documentAutoSave";
 
 import { useLanguage } from "../i18n/LanguageContext";
 import type { BedRateDetail } from "./Rate";
@@ -344,18 +346,47 @@ function Invoice({
 
     const printInvoice = async () => {
       setInvoicePdfError("");
-      if (
-        !window.electronAPI ||
-        savedInvoiceNumber === generatedInvoice.invoiceNumber
-      ) {
-        printInvoiceDocument();
+      if (!window.electronAPI) {
+        try {
+          const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+            title: generatedInvoice.invoiceType === "CREDIT_MEMO" ? "CREDIT MEMO" : "CASH MEMO / INVOICE",
+            subtitle: `Invoice No: ${generatedInvoice.invoiceNumber}`,
+            fileName: generatedInvoice.invoiceNumber,
+            footerLabel: `Invoice: ${generatedInvoice.invoiceNumber} · Booking: ${generatedInvoice.bookingReference || bookingReference || ""}`,
+            meta: [
+              ["Booking Reference", generatedInvoice.bookingReference || bookingReference || bookingId || "—"],
+              ["Invoice Date", generatedInvoice.invoiceDate || "—"],
+              ["Guest Name", guestName || "—"],
+              ["Payment Method", generatedInvoice.paymentMethod || "—"],
+            ],
+            sections: [
+              {
+                heading: "Payment Details",
+                pairs: [
+                  ["Total Amount", `₹${Number(generatedInvoice.totalAmount ?? totalAmount ?? 0).toFixed(2)}`],
+                  ["Amount Paid", `₹${Number(generatedInvoice.paidAmount ?? 0).toFixed(2)}`],
+                  ["Transaction / Ref", generatedInvoice.transactionNumber || "—"],
+                ],
+              },
+            ],
+          });
+          await autoSavePdfToServer("invoices", fileName, pdfBytes);
+          if (bookingId) await syncBookingDocumentsToServer(bookingId);
+        } catch (err) {
+          console.warn("Invoice auto-save skipped:", err);
+        }
+        triggerBrowserPrintWithTitle(generatedInvoice.invoiceNumber, printInvoiceDocument);
+        return;
+      }
+      if (savedInvoiceNumber === generatedInvoice.invoiceNumber) {
+        triggerBrowserPrintWithTitle(generatedInvoice.invoiceNumber, printInvoiceDocument);
         return;
       }
 
       setSavingInvoicePdf(true);
       try {
         await saveInvoicePdf();
-        printInvoiceDocument();
+        triggerBrowserPrintWithTitle(generatedInvoice.invoiceNumber, printInvoiceDocument);
       } catch (error) {
         console.error("Invoice PDF auto-save failed:", error);
         setInvoicePdfError(
@@ -634,7 +665,10 @@ function Invoice({
                 setSavingInvoicePdf(true);
                 setInvoicePdfError("");
                 try {
-                  if (savedInvoiceNumber !== generatedInvoice.invoiceNumber) {
+                  if (
+                    window.electronAPI?.saveInvoicePdf &&
+                    savedInvoiceNumber !== generatedInvoice.invoiceNumber
+                  ) {
                     await saveInvoicePdf();
                   }
                   onContinueToRoomLock();

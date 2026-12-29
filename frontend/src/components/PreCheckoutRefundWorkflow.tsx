@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { apiFetch } from "../api";
+import { generateStructuredPdfBytes, triggerBrowserPrintWithTitle } from "../browserPdf";
+import { autoSavePdfToServer } from "../documentAutoSave";
 import { formatActualStay, formatExpectedStay } from "../stayTimes";
 import BookingDocumentScan from "./BookingDocumentScan";
 import RefundMemoDocument from "./RefundMemoDocument";
@@ -182,7 +184,46 @@ export default function PreCheckoutRefundWorkflow({
 
   const createMemoPdf = async (details: MemoDetails): Promise<string | null> => {
     if (!window.electronAPI?.saveRefundMemoPdf) {
-      setError("Refund memo PDF saving is available only in the ESM Rest House desktop app.");
+      try {
+        const { fileName, pdfBytes } = await generateStructuredPdfBytes({
+          title: "PRE CHECK-OUT REFUND MEMO",
+          subtitle: `Memo No: ${details.memoNumber}`,
+          fileName: details.memoNumber,
+          footerLabel: `Refund Memo: ${details.memoNumber} · Booking: ${booking.booking_reference}`,
+          meta: [
+            ["Booking Reference", booking.booking_reference],
+            ["Memo Date", details.memoDate || "—"],
+            ["Guest", booking.booking_person_name || "—"],
+            ["Room / Bed", `${booking.room_number}${booking.bed_number == null ? "" : ` · Bed ${booking.bed_number}`}`],
+          ],
+          sections: [
+            {
+              heading: "Refund Summary",
+              pairs: [
+                ["Original Amount", `₹${Number(details.originalAmount || 0).toFixed(2)}`],
+                ["Deduction Amount", `₹${Number(details.deductionAmount || 0).toFixed(2)}`],
+                ["Refund Amount", `₹${Number(details.refundAmount || 0).toFixed(2)}`],
+                ["Reason", details.reason || "—"],
+                ["Account Holder", details.accountHolder || "—"],
+                ["Bank / IFSC", [details.bankName, details.ifsc].filter(Boolean).join(" · ") || "—"],
+                ["Account No.", details.accountNumber || "—"],
+              ],
+            },
+          ],
+        });
+        const saved = await autoSavePdfToServer("refund-memos", fileName, pdfBytes);
+        setSavedPdfPath(saved?.relativePath ?? "");
+        setNotice(saved
+          ? `Refund memo PDF auto-saved to ${saved.relativePath}.`
+          : `Print / Save PDF dialog opened for ${details.memoNumber}.pdf.`);
+        setError("");
+        return saved?.relativePath ?? null;
+      } catch (autoError) {
+        console.warn("Pre-checkout refund memo auto-save skipped:", autoError);
+      }
+      triggerBrowserPrintWithTitle(details.memoNumber);
+      setNotice(`Print / Save PDF dialog opened for ${details.memoNumber}.pdf.`);
+      setError("");
       return null;
     }
     try {

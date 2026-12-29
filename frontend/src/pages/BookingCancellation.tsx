@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "../App.css";
 import "./BookingCancellation.css";
 import { apiFetch } from "../api";
+import { generateStructuredPdfBytes } from "../browserPdf";
+import { autoSavePdfToServer } from "../documentAutoSave";
 import type { User } from "../App";
 import BookingDocumentScan from "../components/BookingDocumentScan";
 import CancellationMemoButton, {
@@ -86,15 +88,46 @@ function CancellationReceipt({
     setPdfMessage("");
     try {
       const savePrintablePdf = window.electronAPI?.savePrintablePdf;
-      if (!savePrintablePdf) throw new Error("PDF saving is available in the desktop app.");
-      const saved = await savePrintablePdf("refund-memos", `Cancellation-${record.booking_reference}`);
+      const fileName = `Cancellation-${record.booking_reference}`;
+      if (!savePrintablePdf) {
+        const { pdfBytes } = await generateStructuredPdfBytes({
+          title: "BOOKING CANCELLATION RECEIPT",
+          subtitle: `Booking: ${record.booking_reference}`,
+          fileName,
+          footerLabel: `Cancellation: ${record.booking_reference}`,
+          meta: [
+            ["Booking Reference", record.booking_reference],
+            ["Cancelled On", record.cancelled_at ? formatTime(record.cancelled_at) : "—"],
+            ["Room / Bed", record.room_details || "—"],
+            ["Refund Status", record.refund_status.replaceAll("_", " ")],
+          ],
+          sections: [
+            {
+              heading: "Cancellation & Refund Details",
+              pairs: [
+                ["Reason", record.cancellation_reason || "—"],
+                ["Refund Amount", formatMoney(record.refund_amount)],
+                ["Deduction / Fee", formatMoney(record.cancellation_charge)],
+                ["Bank Account", bankDetails?.accountNumber || "—"],
+              ],
+            },
+          ],
+        });
+        const saved = await autoSavePdfToServer("cancellations", `${fileName}.pdf`, pdfBytes);
+        setPdfStatus("saved");
+        setPdfMessage(saved
+          ? `Cancellation PDF auto-saved: ${saved.relativePath}`
+          : `Ready to print ${fileName}.pdf.`);
+        return;
+      }
+      const saved = await savePrintablePdf("refund-memos", fileName);
       setPdfStatus("saved");
       setPdfMessage(`Cancellation PDF saved: ${saved.filePath}`);
     } catch (saveError) {
       setPdfStatus("error");
       setPdfMessage(saveError instanceof Error ? saveError.message : "Unable to save cancellation PDF.");
     }
-  }, [record.booking_reference]);
+  }, [record, bankDetails]);
 
   useEffect(() => {
     if (!autoSavePdf) return;

@@ -6,7 +6,6 @@ import { BOOKING_CHECK_IN_TIME, BOOKING_TIME_ZONE } from "../services/bookingSch
 import { BedHoldConflict, syncBedHolds, validBedSelections } from "../services/dormitoryHolds.js";
 import { isRequestId } from "../services/receptionistBookingRequests.js";
 import { AUTHORITY_ROLES } from "../services/vipRoomPermission.js";
-import { CHECKOUT_GRACE_MINUTES } from "../services/delayedCheckoutFine.js";
 import {
   accommodationConflictPredicate,
   isBedwiseAccommodation,
@@ -526,134 +525,6 @@ router.delete("/:roomId", async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Unable to remove this room.",
-    });
-  } finally {
-    client.release();
-  }
-});
-
-router.get("/delayed-checkout-rates", async (req, res) => {
-  if (req.authUser?.role !== "ADMIN") {
-    return res.status(403).json({
-      success: false,
-      message: "Only an ADMIN can view delayed check-out rates.",
-    });
-  }
-
-  try {
-    const result = await pool.query(
-      `
-      SELECT rate_category, hourly_rate,
-             MAX(grace_period_minutes) OVER () AS grace_period_minutes
-      FROM delayed_checkout_rate_cards
-      ORDER BY CASE rate_category
-        WHEN 'AC' THEN 1
-        WHEN 'NAC' THEN 2
-        WHEN 'VIP' THEN 3
-      END
-      `
-    );
-    const rates = Object.fromEntries(
-      result.rows.map(
-        (row: { rate_category: string; hourly_rate: string | number }) => [
-          row.rate_category,
-          Number(row.hourly_rate),
-        ]
-      )
-    );
-    for (const category of ["AC", "NAC", "VIP"]) {
-      if (!Number.isFinite(rates[category])) {
-        throw new Error(
-          `Delayed check-out rate for ${category} is missing or invalid.`
-        );
-      }
-    }
-    return res.json({
-      success: true,
-      rates,
-      gracePeriodMinutes: Number(result.rows[0]?.grace_period_minutes ?? CHECKOUT_GRACE_MINUTES),
-    });
-  } catch (error) {
-    console.error("Delayed check-out rate fetch error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Unable to fetch delayed check-out rates.",
-    });
-  }
-});
-
-router.put("/delayed-checkout-rates", async (req, res) => {
-  if (req.authUser?.role !== "ADMIN") {
-    return res.status(403).json({
-      success: false,
-      message: "Only an ADMIN can update delayed check-out rates.",
-    });
-  }
-
-  const categories = ["AC", "NAC", "VIP"] as const;
-  const rates = req.body?.rates;
-  const gracePeriodMinutes = Number(req.body?.gracePeriodMinutes);
-  const parseRate = (value: unknown): number | null => {
-    if (typeof value !== "number" && typeof value !== "string") {
-      return null;
-    }
-    const rate = Number(value);
-    return Number.isFinite(rate) &&
-      rate >= 0 &&
-      rate <= 9_999_999_999.99
-      ? rate
-      : null;
-  };
-
-  if (
-    typeof rates !== "object" ||
-    rates === null ||
-    Array.isArray(rates) ||
-    !Number.isSafeInteger(gracePeriodMinutes) ||
-    gracePeriodMinutes < 0 ||
-    gracePeriodMinutes > 1440 ||
-    categories.some((category) =>
-      parseRate(Reflect.get(rates, category)) === null
-    )
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: "Valid non-negative hourly rates are required for AC, NAC and VIP rooms.",
-    });
-  }
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    for (const category of categories) {
-      await client.query(
-        `
-        INSERT INTO delayed_checkout_rate_cards (
-          rate_category, hourly_rate, grace_period_minutes, updated_by, updated_at
-        )
-        VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
-        ON CONFLICT (rate_category)
-        DO UPDATE SET
-          hourly_rate = EXCLUDED.hourly_rate,
-          grace_period_minutes = EXCLUDED.grace_period_minutes,
-          updated_by = EXCLUDED.updated_by,
-          updated_at = CURRENT_TIMESTAMP
-        `,
-        [category, parseRate(Reflect.get(rates, category)), gracePeriodMinutes, req.authUser!.id]
-      );
-    }
-
-    await client.query("COMMIT");
-    return res.json({
-      success: true,
-      message: "Shared delayed check-out rates saved.",
-    });
-  } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Delayed check-out rate update error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Unable to save delayed check-out rates.",
     });
   } finally {
     client.release();
@@ -2184,6 +2055,9 @@ router.get("/", async (req, res) => {
         message: "Authenticated user is required",
       });
     }
+    const isAdvanceMode =
+      String(req.query.availability_mode ?? "").trim().toLowerCase() === "advance" &&
+      Boolean(requestedDates.checkIn && requestedDates.checkOut);
     await completeExpiredHousekeepingCycles(pool);
 
     /*
@@ -2371,7 +2245,7 @@ router.get("/", async (req, res) => {
                     b.check_in_date + 1
                   ) > $2::date
                 )
-                OR ci.id IS NOT NULL
+                ${isAdvanceMode ? "" : "OR ci.id IS NOT NULL"}
               )
             UNION ALL
             SELECT
@@ -2453,7 +2327,9 @@ router.get("/", async (req, res) => {
             CASE
               WHEN $2::date IS NULL
                 THEN cycle.state = 'PENDING_ASSIGNMENT' OR cycle.auto_available_at > CURRENT_TIMESTAMP
-              ELSE cycle.state = 'PENDING_ASSIGNMENT'
+              ELSE ${isAdvanceMode
+                ? "(cycle.state = 'PENDING_ASSIGNMENT' AND $2::date <= (CURRENT_TIMESTAMP AT TIME ZONE $4::text)::date)"
+                : "cycle.state = 'PENDING_ASSIGNMENT'"}
                 OR cycle.auto_available_at > (
                   ($2::date::text || ' ' || $3::text)::timestamp AT TIME ZONE $4::text
                 )
@@ -2513,30 +2389,63 @@ router.get("/", async (req, res) => {
       -----------------------------------------------------
       */
 
-      const checkedInResult =
-        await pool.query(
-          `
-          SELECT
-            COUNT(*)::INTEGER AS count
+      const checkedInResult = isAdvanceMode
+        ? await pool.query(
+            `
+            SELECT
+              COUNT(*)::INTEGER AS count
 
-          FROM check_ins ci
+            FROM check_ins ci
 
-          INNER JOIN allotments a
-            ON a.id = ci.allotment_id
+            INNER JOIN allotments a
+              ON a.id = ci.allotment_id
 
-          INNER JOIN bookings b
-            ON b.id = a.booking_id
+            INNER JOIN bookings b
+              ON b.id = a.booking_id
 
-          LEFT JOIN check_outs co
-            ON co.allotment_id = ci.allotment_id
+            LEFT JOIN check_outs co
+              ON co.allotment_id = ci.allotment_id
 
-          WHERE
-            a.room_id = $1
-            AND a.allotment_status = 'ALLOTTED'
-            AND co.id IS NULL
-          `,
-          [room.id]
-        );
+            WHERE
+              a.room_id = $1
+              AND (a.bed_id IS NULL OR NOT $4::boolean)
+              AND a.allotment_status = 'ALLOTTED'
+              AND co.id IS NULL
+              AND COALESCE(ci.check_in_time::date, b.check_in_date) < GREATEST($3::date, $2::date + 1)
+              AND GREATEST(
+                b.expected_check_out_date,
+                b.check_in_date + 1
+              ) > $2::date
+              AND NOT (
+                b.expected_check_out_date = $2::date
+                AND b.check_in_date < $2::date
+              )
+            `,
+            [room.id, requestedDates.checkIn, requestedDates.checkOut, isBedRoom]
+          )
+        : await pool.query(
+            `
+            SELECT
+              COUNT(*)::INTEGER AS count
+
+            FROM check_ins ci
+
+            INNER JOIN allotments a
+              ON a.id = ci.allotment_id
+
+            INNER JOIN bookings b
+              ON b.id = a.booking_id
+
+            LEFT JOIN check_outs co
+              ON co.allotment_id = ci.allotment_id
+
+            WHERE
+              a.room_id = $1
+              AND a.allotment_status = 'ALLOTTED'
+              AND co.id IS NULL
+            `,
+            [room.id]
+          );
 
       const checkedInCount = Number(
         checkedInResult.rows[0]?.count || 0
@@ -2573,7 +2482,7 @@ router.get("/", async (req, res) => {
             AND (
               $2::date IS NULL
               OR (
-                b.check_in_date < $3::date
+                b.check_in_date < ${isAdvanceMode ? "GREATEST($3::date, $2::date + 1)" : "$3::date"}
                 AND GREATEST(
                   b.expected_check_out_date,
                   b.check_in_date + 1
@@ -2773,7 +2682,19 @@ router.get("/", async (req, res) => {
             ...bed,
             bed_status: "OUT_OF_SERVICE",
           }))
-        : bedsResult.rows;
+        : isAdvanceMode
+          ? bedsResult.rows.map((bed) => {
+              const status = String(bed.bed_status ?? "").toUpperCase().replaceAll(" ", "_");
+              const isTransientLiveStatus = [
+                "OCCUPIED",
+                "RESERVED",
+                "BOOKED",
+                "NEEDS_CLEANING",
+                "CLEANING",
+              ].includes(status);
+              return isTransientLiveStatus ? { ...bed, bed_status: "AVAILABLE" } : bed;
+            })
+          : bedsResult.rows;
 
       /*
       -----------------------------------------------------
@@ -3137,6 +3058,9 @@ router.get(
       const {
         roomId,
       } = req.params;
+      const isAdvanceMode =
+        String(req.query.availability_mode ?? "").trim().toLowerCase() === "advance" &&
+        Boolean(requestedDates.checkIn && requestedDates.checkOut);
 
       const result =
         await pool.query(
@@ -3166,13 +3090,13 @@ router.get(
                       $2::date IS NULL
                       AND $3::date IS NULL
                     )
-                    OR EXISTS (
+                    ${isAdvanceMode ? "" : `OR EXISTS (
                       SELECT 1
                       FROM check_ins ci
                       WHERE ci.allotment_id = a.id
-                    )
+                    )`}
                     OR (
-                      NOT EXISTS (
+                      ${isAdvanceMode ? "" : `NOT EXISTS (
                         SELECT 1
                         FROM check_ins ci
                         WHERE ci.allotment_id = a.id
@@ -3183,7 +3107,7 @@ router.get(
                               ci.allotment_id
                           )
                       )
-                      AND bk.check_in_date <
+                      AND `}bk.check_in_date <
                         GREATEST($3::date, $2::date + 1)
                       AND GREATEST(
                         bk.expected_check_out_date,
@@ -3238,6 +3162,7 @@ router.get(
                   WHEN EXISTS (
                     SELECT 1
                     FROM allotments a
+                    ${isAdvanceMode ? "INNER JOIN bookings bk_occ ON bk_occ.id = a.booking_id" : ""}
                     INNER JOIN check_ins ci
                       ON ci.allotment_id = a.id
                     WHERE a.room_id = b.room_id
@@ -3251,18 +3176,29 @@ router.get(
                         FROM check_outs co
                         WHERE co.allotment_id = a.id
                       )
+                      ${isAdvanceMode ? `AND bk_occ.check_in_date < GREATEST($3::date, $2::date + 1)
+                      AND GREATEST(bk_occ.expected_check_out_date, bk_occ.check_in_date + 1) > $2::date
+                      AND NOT (bk_occ.expected_check_out_date = $2::date AND bk_occ.check_in_date < $2::date)` : ""}
                   )
                     THEN 'OCCUPIED'
                   ELSE 'RESERVED'
                 END
-              WHEN UPPER(b.bed_status) IN (
+              WHEN ${isAdvanceMode
+                ? `(
+                    UPPER(b.bed_status) IN ('OUT', 'OUT_OF_SERVICE', 'OUT OF SERVICE', 'BLOCKED', 'MAINTENANCE', 'STORE')
+                    OR (
+                      UPPER(b.bed_status) IN ('NEEDS_CLEANING', 'NEEDS CLEANING', 'CLEANING')
+                      AND $2::date <= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date
+                    )
+                  )`
+                : `UPPER(b.bed_status) IN (
                 'NEEDS_CLEANING',
                 'NEEDS CLEANING',
                 'CLEANING',
                 'OUT',
                 'OUT_OF_SERVICE',
                 'OUT OF SERVICE', 'BLOCKED', 'MAINTENANCE', 'STORE'
-              )
+              )`}
                 THEN UPPER(b.bed_status)
               WHEN EXISTS (
                 SELECT 1 FROM receptionist_bed_holds h
@@ -3374,7 +3310,7 @@ router.get(
                 checkout.departing_on_arrival OR (
                   bk.check_in_date < GREATEST($3::date, $2::date + 1)
                   AND GREATEST(bk.expected_check_out_date, bk.check_in_date + 1) > $2::date
-                ) OR EXISTS (
+                ) ${isAdvanceMode ? "" : `OR EXISTS (
                   SELECT 1
                   FROM check_ins active_ci
                   WHERE active_ci.allotment_id = selection.allotment_id
@@ -3382,7 +3318,7 @@ router.get(
                       SELECT 1 FROM check_outs active_co
                       WHERE active_co.allotment_id = active_ci.allotment_id
                     )
-                )
+                )`}
               )
             ORDER BY checkout.departing_on_arrival, ci.check_in_time DESC NULLS LAST,
               selection.selected_at DESC NULLS LAST, bk.booking_reference
